@@ -43,7 +43,8 @@ pub struct Found {
 pub enum Answer {
     /// To the question with that number. Not `last`: what can be seen in
     /// pictures comes after it, with these again.
-    Found { n: u64, found: Vec<Found>, last: bool },
+    /// `scanning` (with the last): not every file was looked at yet.
+    Found { n: u64, found: Vec<Found>, last: bool, scanning: bool },
     /// A small picture of a file (a PNG), if there is one.
     Small { path: PathBuf, at: Option<f64>, is: Option<PathBuf> },
 }
@@ -98,6 +99,8 @@ impl Search {
         self.say(json!({"n": n, "q": q, "below": below.and_then(Path::to_str), "most": most})).then_some(n)
     }
 
+    /// A question ends the wait for those asked before it: ask again for what
+    /// is still wanted.
     pub fn small(&mut self, path: &Path, at: Option<f64>) {
         if let Some(p) = path.to_str() {
             self.say(json!({"small": p, "at": at}));
@@ -137,7 +140,7 @@ fn parse(line: &str) -> Option<Answer> {
             text: f["text"].as_str().unwrap_or_default().into(),
         })
     };
-    Some(Answer::Found { n: v["n"].as_u64()?, found: v["found"].as_array()?.iter().filter_map(one).collect(), last: v["last"].as_bool().unwrap_or(true) })
+    Some(Answer::Found { n: v["n"].as_u64()?, found: v["found"].as_array()?.iter().filter_map(one).collect(), last: v["last"].as_bool().unwrap_or(true), scanning: v["scanning"].as_bool().unwrap_or(false) })
 }
 
 #[cfg(test)]
@@ -146,8 +149,8 @@ mod tests {
 
     #[test]
     fn answers() {
-        let a = parse(r#"{"n":3,"found":[{"path":"/a/b.mp4","kind":"film","why":"seen","at":12.0,"text":"","score":1.4},{"path":"/c"}],"last":false}"#).unwrap();
-        assert_eq!(a, Answer::Found { n: 3, found: vec![Found { path: "/a/b.mp4".into(), kind: Kind::Film, why: Why::Seen, at: Some(12.0), text: String::new() }], last: false });
+        let a = parse(r#"{"n":3,"found":[{"path":"/a/b.mp4","kind":"film","why":"seen","at":12.0,"text":"","score":1.4},{"path":"/c"}],"last":true,"scanning":true}"#).unwrap();
+        assert_eq!(a, Answer::Found { n: 3, found: vec![Found { path: "/a/b.mp4".into(), kind: Kind::Film, why: Why::Seen, at: Some(12.0), text: String::new() }], last: true, scanning: true });
         assert_eq!(parse(r#"{"small":"/a","at":null,"is":"/b.png"}"#), Some(Answer::Small { path: "/a".into(), at: None, is: Some("/b.png".into()) }));
         assert_eq!(parse("nothing"), None);
     }

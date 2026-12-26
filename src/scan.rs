@@ -4,7 +4,7 @@
 use crate::eye::{Eye, Way};
 use crate::film::Glance;
 use crate::picture::open;
-use crate::store::{Kind, Part, Store, Todo};
+use crate::store::{Kind, Part, Store, Todo, TAGS_READ};
 use crate::walk::Walk;
 use crate::{content, film};
 use image::{imageops, RgbImage};
@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 
 /// Set by the signal that ends it.
 pub static STOP: AtomicBool = AtomicBool::new(false);
+
+/// The model that sees.
+pub const EYE: &str = "vision_model_fp16.onnx";
 
 /// Smaller pictures are icons.
 const SMALL: u32 = 64;
@@ -44,7 +47,7 @@ impl Looker {
     /// The whole picture and its parts, for what is small in it.
     fn ways(&mut self, p: &RgbImage, parts: bool) -> Result<Vec<Way>, String> {
         if self.eye.is_none() {
-            self.eye = Some(Eye::open(&crate::models().join("vision_model_fp16.onnx"))?);
+            self.eye = Some(Eye::open(&crate::models().join(EYE))?);
         }
         self.used = Instant::now();
         let eye = self.eye.as_ref().ok_or("no model")?;
@@ -66,8 +69,9 @@ impl Looker {
         Ok(out)
     }
 
-    /// `go`: waits while the computer has something better to do.
-    pub fn file(&mut self, store: &mut Store, t: &Todo, go: &mut dyn FnMut(Kind) -> bool) -> Result<(), String> {
+    /// `go`: waits while the computer has something better to do. False: there
+    /// is more to do, when it is its turn again.
+    pub fn file(&mut self, store: &mut Store, t: &Todo, go: &mut dyn FnMut(Kind) -> bool) -> Result<bool, String> {
         let path = Path::new(&t.path);
         match t.kind {
             Kind::Document => {
@@ -85,24 +89,23 @@ impl Looker {
                 let words = film::about(path)?.words;
                 store.add(t, &[Part { words, ..Part::default() }], 0.0)?;
             }
-            Kind::Film => self.film(store, t, path, go)?,
+            Kind::Film => return self.film(store, t, path, go),
             Kind::Folder | Kind::Other => {}
         }
-        Ok(())
+        Ok(true)
     }
 
-    fn film(&mut self, store: &mut Store, t: &Todo, path: &Path, go: &mut dyn FnMut(Kind) -> bool) -> Result<(), String> {
+    fn film(&mut self, store: &mut Store, t: &Todo, path: &Path, go: &mut dyn FnMut(Kind) -> bool) -> Result<bool, String> {
         let about = film::about(path)?;
-        if t.upto == 0.0 && !store.add(t, &[Part { words: about.words, ..Part::default() }], 0.0)? {
-            return Ok(());
+        if t.upto == 0.0 {
+            let same = store.add(t, &[Part { words: about.words, ..Part::default() }], TAGS_READ)?;
+            return Ok(!same || !about.pictures);
         }
-        if !about.pictures {
-            return Ok(());
-        }
+        let from = if t.upto > TAGS_READ { t.upto } else { 0.0 };
         let step = film::step(about.seconds);
         let (mut glance, mut way, mut said): (Option<Glance>, Option<Way>, String) = (None, None, String::new());
         let (mut parts, mut kept) = (vec![], Instant::now());
-        for (at, p) in film::moments(path, t.upto, step)? {
+        for (at, p) in film::moments(path, from, step)? {
             if !go(Kind::Film) {
                 return Err(STOPPED.into());
             }
@@ -128,13 +131,13 @@ impl Looker {
             // so that a long one goes on where it was
             if kept.elapsed() > Duration::from_secs(20) {
                 if !store.add(t, &parts, at + step)? {
-                    return Ok(());
+                    return Ok(true);
                 }
                 parts.clear();
                 kept = Instant::now();
             }
         }
-        store.add(t, &parts, about.seconds.max(t.upto)).map(|_| ())
+        store.add(t, &parts, about.seconds.max(t.upto)).map(|_| true)
     }
 }
 
@@ -190,7 +193,7 @@ pub fn run(home: &Path, forever: bool, talk: bool) -> Result<(), String> {
     let mut dirty: HashSet<PathBuf> = HashSet::new();
     let mut since = Instant::now();
     while !stopped() {
-        let t = store.next(may(Kind::Film))?.filter(|t| may(t.kind));
+        let t = store.next(crate::eyes(), may(Kind::Film))?.filter(|t| may(t.work()));
         let wait = if t.is_some() { Duration::ZERO } else if dirty.is_empty() { Duration::from_secs(5) } else { Duration::from_millis(500) };
         if t.is_none() && !forever {
             return Ok(());
@@ -233,7 +236,9 @@ pub fn run(home: &Path, forever: bool, talk: bool) -> Result<(), String> {
             println!("{:6} ms  {}{}", began.elapsed().as_millis(), t.path, r.as_ref().err().map(|e| format!(": {e}")).unwrap_or_default());
         }
         // (one that cannot be read is not tried again until it changes)
-        store.finish(&t)?;
+        if r != Ok(false) {
+            store.finish(&t)?;
+        }
     }
     Ok(())
 }

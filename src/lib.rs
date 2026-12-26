@@ -19,6 +19,11 @@ pub fn models() -> PathBuf {
     std::env::var_os("SPLASH_SEARCH_MODELS").map_or("/usr/share/splash-search".into(), PathBuf::from)
 }
 
+/// Without it everything is still found by name, words and tags.
+pub fn eyes() -> bool {
+    models().join(scan::EYE).exists()
+}
+
 fn dir(name: &str, or: &str) -> PathBuf {
     let from = |v: &str| std::env::var_os(v).map(PathBuf::from).filter(|p| p.is_absolute());
     from(name).unwrap_or_else(|| from("HOME").unwrap_or("/".into()).join(or)).join("splash-search")

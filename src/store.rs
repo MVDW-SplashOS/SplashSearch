@@ -35,12 +35,30 @@ impl Kind {
             "jpg" | "jpeg" | "jpe" | "png" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "avif" | "heic" | "heif" | "jxl" => Kind::Picture,
             "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "mpg" | "mpeg" | "wmv" | "flv" | "ogv" | "3gp" | "mts" | "m2ts" => Kind::Film,
             "mp3" | "flac" | "ogg" | "opus" | "m4a" | "wav" | "aac" | "wma" | "oga" | "aiff" => Kind::Music,
-            "pdf" | "txt" | "md" | "markdown" | "rst" | "org" | "tex" | "csv" | "tsv" | "srt" | "vtt" | "ics" | "vcf" | "html" | "htm" | "xhtml" | "docx" | "docm" | "dotx" | "xlsx" | "xlsm" | "pptx"
+            "pdf" | "txt" | "rtf" | "md" | "markdown" | "rst" | "org" | "tex" | "csv" | "tsv" | "srt" | "vtt" | "ics" | "vcf" | "html" | "htm" | "xhtml" | "docx" | "docm" | "dotx" | "xlsx" | "xlsm" | "pptx"
             | "pptm" | "ppsx" | "odt" | "ott" | "ods" | "odp" | "odg" | "epub" => Kind::Document,
+            _ if is_code(name) => Kind::Document,
             _ => Kind::Other,
         }
     }
 }
+
+/// Text that programs read too: it is found by its words, after documents.
+pub fn is_code(name: &str) -> bool {
+    let name = name.to_lowercase();
+    let end = name.rsplit_once('.').map_or("", |(_, e)| e);
+    #[rustfmt::skip]
+    const ENDS: &[&str] = &[
+        "rs", "py", "js", "mjs", "cjs", "ts", "jsx", "tsx", "vue", "svelte", "c", "h", "cc", "cpp", "cxx", "hh", "hpp", "cs", "java", "kt", "kts", "go", "rb", "php",
+        "pl", "pm", "lua", "swift", "scala", "hs", "ml", "ex", "exs", "erl", "clj", "dart", "zig", "vala", "r", "jl", "sql", "sh", "bash", "zsh", "fish", "ps1", "bat",
+        "css", "scss", "less", "xml", "json", "jsonc", "yml", "yaml", "toml", "ini", "conf", "cfg", "desktop", "service", "cmake", "gradle", "diff", "patch", "log",
+        "nix", "tf", "proto", "rhai", "glsl", "wgsl", "asm", "adoc", "bib",
+    ];
+    ENDS.contains(&end) || ["readme", "license", "licence", "copying", "changelog", "authors", "news", "todo", "notes", "makefile", "dockerfile"].contains(&&*name)
+}
+
+/// Where a film is whose tags were read, and nothing of it was looked at yet.
+pub const TAGS_READ: f64 = 1e-6;
 
 /// A picture, a page, or a moment of a film.
 #[derive(Clone, Debug, Default)]
@@ -59,6 +77,13 @@ pub struct Todo {
     pub mtime: i64,
     /// how far into the film it got
     pub upto: f64,
+}
+
+impl Todo {
+    /// What a film says about itself is read as quickly as that of music.
+    pub fn work(&self) -> Kind {
+        if self.kind == Kind::Film && self.upto == 0.0 { Kind::Music } else { self.kind }
+    }
 }
 
 pub fn err(e: rusqlite::Error) -> String {
@@ -133,17 +158,29 @@ impl Store {
         tx.commit()
     }
 
-    /// What to look at next: what is quick first, and of that the newest.
+    /// What to look at next, and of that the newest: first all that takes no
+    /// model (words in documents, the tags of music and films), then what
+    /// pictures show, then films. `eyes`: there is a model to see with.
     /// `heavy`: also what takes long.
-    pub fn next(&self, heavy: bool) -> Result<Option<Todo>, String> {
-        let most = if heavy { Kind::Film } else { Kind::Music } as i64;
-        // (a file that ended this program twice is left alone)
-        self.0
-            .prepare_cached("SELECT id, path, kind, size, mtime, upto FROM files WHERE done = 0 AND tries < 2 AND kind <= ? ORDER BY kind, mtime DESC LIMIT 1")
-            .and_then(|mut s| {
-                s.query_row([most], |r| Ok(Todo { id: r.get(0)?, path: r.get(1)?, kind: Kind::from(r.get(2)?), size: r.get(3)?, mtime: r.get(4)?, upto: r.get(5)? })).optional()
-            })
-            .map_err(err)
+    pub fn next(&self, eyes: bool, heavy: bool) -> Result<Option<Todo>, String> {
+        let steps = [(Kind::Document, "", true), (Kind::Music, "", true), (Kind::Film, "AND upto = 0", true), (Kind::Picture, "", eyes), (Kind::Film, "AND upto > 0", eyes && heavy)];
+        for (kind, more, _) in steps.into_iter().filter(|s| s.2) {
+            // (a file that ended this program twice is left alone)
+            let sql = format!("SELECT id, path, kind, size, mtime, upto FROM files WHERE done = 0 AND tries < 2 AND kind = ? {more} ORDER BY mtime DESC LIMIT 1");
+            let one = self.0.prepare_cached(&sql).and_then(|mut s| {
+                s.query_row([kind as i64], |r| Ok(Todo { id: r.get(0)?, path: r.get(1)?, kind: Kind::from(r.get(2)?), size: r.get(3)?, mtime: r.get(4)?, upto: r.get(5)? })).optional()
+            });
+            if let Some(t) = one.map_err(err)? {
+                return Ok(Some(t));
+            }
+        }
+        Ok(None)
+    }
+
+    /// There are files that were not looked at yet, or it has not begun.
+    pub fn scanning(&self, eyes: bool) -> Result<bool, String> {
+        let todo = "SELECT EXISTS (SELECT 1 FROM files WHERE done = 0 AND tries < 2 AND (? OR kind IN (2, 4) OR (kind = 5 AND upto = 0))) OR NOT EXISTS (SELECT 1 FROM files)";
+        self.0.prepare_cached(todo).and_then(|mut s| s.query_row([eyes], |r| r.get(0))).map_err(err)
     }
 
     pub fn begin(&self, t: &Todo) -> Result<(), String> {

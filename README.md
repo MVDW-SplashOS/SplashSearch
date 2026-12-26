@@ -20,7 +20,8 @@ looked at again. It only gets processor time that nothing else wants. On a
 battery films wait for the mains, and below 40 % everything does.
 
 - **Documents** (`content.rs`): PDF, also scanned paper, Word, Excel,
-  PowerPoint, OpenDocument, EPUB, web pages and plain text.
+  PowerPoint, OpenDocument, EPUB, RTF, web pages and plain text. Source code,
+  settings and logs too; they come after the documents.
 - **Pictures**: the text in them, by SplashOCR, and what they show: the whole
   picture and four parts of it, for what is small.
 - **Films** (`film.rs`): a moment every second, or every few in a long one, when
@@ -31,6 +32,10 @@ Not looked at: hidden files and folders, `node_modules` and other folders with
 a `CACHEDIR.TAG`, other disks, pictures in folders with a `.git`. A file named
 `.nomedia` or `.trackerignore` closes a folder for it. What is said in a film is
 not listened to.
+
+What takes no model goes first: the names at once, then the words in documents
+and the tags of music and films. Without the models (`models.txt`) that is all
+there is, and pictures and films wait until they are there.
 
 ## What can be seen
 

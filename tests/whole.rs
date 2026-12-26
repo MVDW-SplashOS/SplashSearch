@@ -127,6 +127,53 @@ fn what_changes_is_followed() {
     h.until("second", |f| f.is_empty());
 }
 
+#[test]
+fn without_a_model() {
+    let h = Home::new("blind");
+    h.put("one.jpg", photo("cat.jpg"));
+    h.put("budget.rtf", r"{\rtf1 the walrus costs \'80 5}");
+    h.put("src/main.rs", "// the walrus is drawn here");
+    h.put("Makefile", "walrus: main.o");
+    h.put("animals.txt", "a walrus");
+    let made = |args: &[&str], name: &str| {
+        assert!(Command::new("ffmpeg").args(["-nostdin", "-v", "error"]).args(args).arg(h.dir.join("home").join(name)).status().unwrap().success());
+    };
+    made(&["-f", "lavfi", "-i", "sine=d=1", "-metadata", "artist=The Walruses"], "song.ogg");
+    made(&["-f", "lavfi", "-i", "color=d=1", "-metadata", "title=Walrus holiday"], "film.mkv");
+    let run = |args: &[&str]| {
+        let out = h.command(args).env("SPLASH_SEARCH_MODELS", h.dir.join("none")).output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(!run(&["--scan"]).contains("one.jpg"));
+    let found = run(&["walrus"]);
+    for name in ["budget.rtf", "main.rs", "Makefile", "animals.txt", "song.ogg", "film.mkv"] {
+        assert!(found.contains(name), "{name}: {found}");
+    }
+    // documents before what is written for programs
+    let at = |n: &str| found.find(n).unwrap();
+    assert!(at("animals.txt") < at("Makefile") && at("budget.rtf") < at("main.rs"), "{found}");
+    assert!(run(&["one"]).contains("name "));
+    // and with one the picture still has its turn, and the film goes on
+    let more = h.scan();
+    assert!(more.contains("one.jpg") && more.contains("film.mkv") && !more.contains("song.ogg"), "{more}");
+    assert_eq!(h.find("cat"), ["seen one.jpg"]);
+    assert_eq!(h.scan(), "");
+}
+
+#[test]
+fn what_takes_no_model_goes_first() {
+    let h = Home::new("order");
+    for n in ["a.jpg", "b.jpg"] {
+        h.put(n, photo("cat.jpg"));
+    }
+    h.put("c.txt", "words");
+    assert!(Command::new("ffmpeg").args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=d=1"]).arg(h.dir.join("home/d.mkv")).status().unwrap().success());
+    let said = h.scan();
+    let order: Vec<&str> = said.lines().filter_map(|l| l.rsplit('/').next()).collect();
+    assert_eq!((order[0], order[1], order[4], order.len()), ("c.txt", "d.mkv", "d.mkv", 5), "{said}");
+}
+
 fn photo(n: &str) -> Vec<u8> {
     std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pictures").join(n)).unwrap()
 }

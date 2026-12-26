@@ -49,7 +49,11 @@ pub fn parts(file: &Path, read: &mut dyn FnMut(&RgbImage) -> Result<String, Stri
                 b if b.contains(&0) => return Err("no text".into()),
                 b => String::from_utf8_lossy(b).into_owned(),
             };
-            if ["html", "htm", "xhtml"].contains(&end.as_str()) { bare(&text) } else { text }
+            match end.as_str() {
+                "html" | "htm" | "xhtml" => bare(&text),
+                "rtf" => rich(&text),
+                _ => text,
+            }
         }
     };
     if text.len() > KEPT {
@@ -83,6 +87,77 @@ fn packed(file: &Path) -> Result<String, String> {
         }
     }
     Ok(out)
+}
+
+/// The text of RTF.
+fn rich(text: &str) -> String {
+    let mut out = String::new();
+    // for each group: nothing of it is text; signs to skip after a \\u
+    let mut groups = vec![(false, 1usize)];
+    let mut skip = 0;
+    let mut c = text.chars().peekable();
+    let mut put = |t: char, hidden: bool, skip: &mut usize| {
+        if *skip > 0 {
+            *skip -= 1;
+        } else if !hidden {
+            out.push(t);
+        }
+    };
+    while let Some(t) = c.next() {
+        let (hidden, after) = groups.last().copied().unwrap_or((false, 1));
+        match t {
+            '{' => groups.push((hidden, after)),
+            '}' => {
+                groups.pop();
+                skip = 0;
+            }
+            '\r' | '\n' => {}
+            '\\' => match c.next() {
+                Some('\'') => {
+                    let hex: String = c.by_ref().take(2).collect();
+                    // (Latin-1, but for the signs of Windows-1252 people type)
+                    let sign = match u8::from_str_radix(&hex, 16).unwrap_or(b' ') {
+                        0x80 => '€',
+                        0x85 => '…',
+                        0x91 | 0x92 => '\'',
+                        0x93 | 0x94 => '"',
+                        0x96 | 0x97 => '-',
+                        b => char::from(b),
+                    };
+                    put(sign, hidden, &mut skip);
+                }
+                Some('*') => groups.iter_mut().last().into_iter().for_each(|g| g.0 = true),
+                Some('~') => put(' ', hidden, &mut skip),
+                Some(s @ ('\\' | '{' | '}')) => put(s, hidden, &mut skip),
+                Some(s) if s.is_ascii_alphabetic() => {
+                    let mut word = String::from(s);
+                    while let Some(s) = c.next_if(char::is_ascii_alphabetic) {
+                        word.push(s);
+                    }
+                    let mut number = String::new();
+                    while let Some(s) = c.next_if(|s| s.is_ascii_digit() || (*s == '-' && number.is_empty())) {
+                        number.push(s);
+                    }
+                    c.next_if_eq(&' ');
+                    match &*word {
+                        "par" | "line" | "row" | "sect" | "page" => put('\n', hidden, &mut 0),
+                        "tab" | "cell" => put(' ', hidden, &mut 0),
+                        "fonttbl" | "colortbl" | "stylesheet" | "info" | "pict" | "object" => groups.iter_mut().last().into_iter().for_each(|g| g.0 = true),
+                        "uc" => groups.iter_mut().last().into_iter().for_each(|g| g.1 = number.parse().unwrap_or(1)),
+                        "u" => {
+                            let n = number.parse::<i32>().unwrap_or(32);
+                            put(char::from_u32(if n < 0 { n + 65536 } else { n } as u32).unwrap_or(' '), hidden, &mut 0);
+                            skip = after;
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            },
+            t => put(t, hidden, &mut skip),
+        }
+    }
+    out
 }
 
 /// Text without its marks: words stay whole when only their look changes.
@@ -140,12 +215,19 @@ fn plain(t: &str, out: &mut String) {
 
 #[cfg(test)]
 mod tests {
-    use super::bare;
+    use super::{bare, rich};
 
     #[test]
     fn marks_go_and_words_stay() {
         assert_eq!(bare("<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Rek</w:t></w:r><w:r><w:t>ening &amp; meer</w:t></w:r></w:p><w:p>two</w:p>").trim(), "Rekening & meer\ntwo");
         assert_eq!(bare("<style>p{a:b}</style><p>caf&#233; &x; <b>go</b>ne<script>if(a<b)</script><!-- <p>no --> on").split_whitespace().collect::<Vec<_>>(), ["café", "&x;", "gone", "on"]);
         assert_eq!(bare("a < b"), "a ");
+    }
+
+    #[test]
+    fn rich_text() {
+        let t = r"{\rtf1\ansi{\fonttbl{\f0 Arial;}}{\*\generator Word;}\f0\b Rek\b0 ening caf\'e9 \u8364?5\par two\tab\{x\}}";
+        assert_eq!(rich(t), "Rekening café €5\ntwo {x}");
+        assert_eq!(rich(r"}}\"), "");
     }
 }

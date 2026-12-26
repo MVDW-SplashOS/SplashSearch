@@ -84,8 +84,10 @@ struct Asked {
     over: bool,
 }
 
-/// `{"n", "q", "below", "most"}` is answered with `{"n", "found", "last"}`, first by the
-/// words and then (`last`) with what can be seen; `{"small", "at"}` with the same and
+/// `{"n", "q", "below", "most"}` is answered with `{"n", "found", "last", "scanning"}`,
+/// first by the words and then (`last`) with what can be seen; `scanning`: there are
+/// files that were not looked at yet. A question ends the wait for small pictures that
+/// were asked for before it; `{"small", "at"}` with the same and
 /// `"is"`, a file or null.
 pub fn serve() -> Result<(), String> {
     let asked = Arc::new((Mutex::new(Asked::default()), Condvar::new()));
@@ -95,7 +97,10 @@ pub fn serve() -> Result<(), String> {
             let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
             let mut now = a.0.lock().unwrap_or_else(|e| e.into_inner());
             if v["small"].is_string() {
-                now.pictures.push_back(v);
+                // (asked again after another question)
+                if !now.pictures.contains(&v) {
+                    now.pictures.push_back(v);
+                }
             } else {
                 now.question = Some(v);
                 // nobody sees those any longer
@@ -152,7 +157,8 @@ pub fn serve() -> Result<(), String> {
         let below = given.map(place);
         let below = below.as_deref();
         let most = v["most"].as_u64().unwrap_or(60) as usize;
-        let answer = |f: &[Found], last: bool| say(json!({"n": v["n"], "found": f.iter().map(|f| named(f, below, given)).collect::<Vec<_>>(), "last": last}));
+        let scanning = query.scanning();
+        let answer = |f: &[Found], last: bool| say(json!({"n": v["n"], "found": f.iter().map(|f| named(f, below, given)).collect::<Vec<_>>(), "last": last, "scanning": last && scanning}));
         let words = query.words(q, below, most).unwrap_or_else(|e| {
             eprintln!("splash-search: {e}");
             vec![]

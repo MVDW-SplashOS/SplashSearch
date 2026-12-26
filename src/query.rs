@@ -1,7 +1,7 @@
 //! Finds files: by name, by the words in them, and by what can be seen.
 
 use crate::eye::{Way, SIZE};
-use crate::store::{err, spaced, Kind, Store};
+use crate::store::{err, is_code, spaced, Kind, Store};
 use rusqlite::params;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -73,6 +73,11 @@ impl Query {
         Query { store, ways: Ways { version: -1, ..Ways::default() } }
     }
 
+    /// Not everything was looked at yet.
+    pub fn scanning(&self) -> bool {
+        self.store.scanning(crate::eyes()).unwrap_or(false)
+    }
+
     /// By name and by the words in it. `below`: only in this folder.
     pub fn words(&self, q: &str, below: Option<&str>, most: usize) -> Result<Vec<Found>, String> {
         self.words_of(q, below, most).map_err(err)
@@ -121,7 +126,7 @@ impl Query {
                 // (a short name says more)
                 3.0 + if stem == whole { 1.0 } else if has_word(stem, &whole) { 0.7 } else if name.starts_with(&whole) { 0.4 } else { 0.0 } + 0.3 / (1.0 + name.chars().count() as f32 / 20.0)
             } else if let Some(t) = text {
-                2.0 + 0.9 * t.2 / (t.2 + 5.0)
+                (if is_code(&name) { 1.6 } else { 2.0 }) + 0.9 * t.2 / (t.2 + 5.0) * if is_code(&name) { 0.4 } else { 1.0 }
             } else {
                 1.5
             };
