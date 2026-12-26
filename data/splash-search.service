@@ -1,0 +1,23 @@
+[Unit]
+Description=Looks at new files, so that they can be found by what is in them
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/splash-search --watch
+Restart=on-failure
+RestartSec=60
+# everything else goes first
+CPUSchedulingPolicy=idle
+IOSchedulingClass=idle
+Nice=19
+OOMScoreAdjust=800
+# nothing leaves the computer, and a file made to break in gets nowhere
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=graphical-session.target

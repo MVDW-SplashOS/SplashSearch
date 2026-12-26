@@ -1,0 +1,171 @@
+//! The program itself, on a home folder of its own.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+struct Home {
+    dir: PathBuf,
+    watch: Option<Child>,
+}
+
+fn models(var: &str, sub: &str) -> PathBuf {
+    std::env::var_os(var).map_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(sub), PathBuf::from)
+}
+
+impl Home {
+    fn new(name: &str) -> Home {
+        let dir = std::env::temp_dir().join(format!("splash-search-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("home")).unwrap();
+        Home { dir, watch: None }
+    }
+
+    fn put(&self, name: &str, what: impl AsRef<[u8]>) -> PathBuf {
+        let p = self.dir.join("home").join(name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, what).unwrap();
+        p
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_splash-search"));
+        c.args(args).env("HOME", self.dir.join("home")).env("XDG_DATA_HOME", self.dir.join("data")).env("XDG_CACHE_HOME", self.dir.join("cache"));
+        c.env("SPLASH_SEARCH_MODELS", models("SPLASH_SEARCH_MODELS", "models")).env("SPLASH_OCR_MODELS", models("SPLASH_OCR_MODELS", "models/ocr"));
+        c
+    }
+
+    fn scan(&self) -> String {
+        let out = self.command(&["--scan"]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// What is found, as "why name", the best first.
+    fn find(&self, q: &str) -> Vec<String> {
+        let out = self.command(&[q]).output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+        let home = format!("{}/", self.dir.join("home").display());
+        String::from_utf8(out.stdout).unwrap().lines().map(|l| l[5..].replace(&home, "")).collect()
+    }
+
+    fn until(&self, q: &str, right: impl Fn(&[String]) -> bool) {
+        let end = Instant::now() + Duration::from_secs(40);
+        loop {
+            let f = self.find(q);
+            if right(&f) {
+                return;
+            }
+            assert!(Instant::now() < end, "{q}: {f:?}");
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        if let Some(mut w) = self.watch.take() {
+            let _ = w.kill();
+            let _ = w.wait();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn names_and_words() {
+    let h = Home::new("words");
+    h.put("Papers/Tax return 2025.txt", "nothing special");
+    h.put("Papers/letter.html", "<p>Dear <b>Zo</b>\u{eb}, the <i>rhu</i>barb is ripe &amp; red</p><script>var hiddenword</script>");
+    h.put("Papers/100%_sure.txt", "x");
+    h.put("work/.git/config", "");
+    h.put("work/docs/guide.md", "frobnicate it");
+    h.put("work/node_modules/a/readme.md", "frobnicate this too");
+    h.put(".secret/a.txt", "frobnicate");
+    h.put("shut/.nomedia", "");
+    h.put("shut/b.txt", "frobnicate");
+    h.put("binary.txt", b"frob\0nicate");
+    h.put("damaged.docx", "no zip");
+    h.put("damaged.pdf", "no pdf");
+    h.put("damaged.jpg", "no picture");
+    h.put("damaged.mp4", "no film");
+    std::os::unix::fs::symlink("/", h.dir.join("home/round")).unwrap();
+    h.scan();
+    assert_eq!(h.scan(), "", "everything was looked at once");
+    assert_eq!(h.find("tax RETURN"), ["name Papers/Tax return 2025.txt"]);
+    assert_eq!(h.find("zoe rhubarb"), ["text Papers/letter.html  “Dear Zoë, the rhubarb is ripe & red”"]);
+    // one word in the name, the other in the file
+    assert_eq!(h.find("letter ripe"), ["text Papers/letter.html"]);
+    assert_eq!(h.find("frobnicate"), ["text work/docs/guide.md  “frobnicate it”"]);
+    assert_eq!(h.find("0%_s"), ["name Papers/100%_sure.txt"]);
+    assert_eq!(h.find("papers"), ["name Papers"]);
+    for none in ["hiddenword", "\"", "* ORQ", "%", "zzz"] {
+        assert!(h.find(none).iter().all(|f| none == "%" && f.contains("100%")), "{none}");
+    }
+}
+
+#[test]
+fn what_changes_is_followed() {
+    let mut h = Home::new("changes");
+    let a = h.put("a/first.txt", "walrus");
+    h.watch = Some(h.command(&["--watch"]).stdout(Stdio::null()).spawn().unwrap());
+    h.until("walrus", |f| f == ["text a/first.txt  “walrus”"]);
+    // there may be only one
+    assert!(!h.command(&["--scan"]).output().unwrap().status.success());
+    h.put("b/c/second.txt", "a second walrus");
+    h.until("walrus", |f| f.len() == 2);
+    std::fs::write(&a, "a narwhal").unwrap();
+    h.until("narwhal", |f| f == ["text a/first.txt  “a narwhal”"]);
+    // a folder gets another name, with all that is in it
+    std::fs::rename(h.dir.join("home/b"), h.dir.join("home/new")).unwrap();
+    h.until("walrus", |f| f == ["text new/c/second.txt  “a second walrus”"]);
+    // and what is in it is still followed
+    h.put("new/c/third.txt", "walrus three");
+    h.until("walrus", |f| f.len() == 2);
+    std::fs::remove_dir_all(h.dir.join("home/new")).unwrap();
+    h.until("walrus", |f| f.is_empty());
+    h.until("second", |f| f.is_empty());
+}
+
+fn photo(n: &str) -> Vec<u8> {
+    std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pictures").join(n)).unwrap()
+}
+
+#[test]
+fn pictures_and_films() {
+    let h = Home::new("seen");
+    h.put("one.jpg", photo("cat.jpg"));
+    h.put("two.jpg", photo("train.jpg"));
+    h.put("three.png", photo("text.png"));
+    // the train for three seconds, then the cat
+    let film = |p: &str| ["-loop", "1", "-t", "3", "-i"].map(String::from).into_iter().chain([h.dir.join("home").join(p).display().to_string()]);
+    let done = Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error"])
+        .args(film("two.jpg"))
+        .args(film("one.jpg"))
+        .args(["-filter_complex", "[0]scale=320:240,setsar=1,fps=10[a];[1]scale=320:240,setsar=1,fps=10[b];[a][b]concat", "-metadata", "title=Holiday in Zanzibar"])
+        .arg(h.dir.join("home/a film.mkv"))
+        .status()
+        .unwrap();
+    assert!(done.success());
+    h.scan();
+    for q in ["cat", "kat", "猫"] {
+        let f = h.find(q);
+        assert!(f.contains(&"seen one.jpg".into()) && f.contains(&"seen a film.mkv at 0:03".into()) && f.len() == 2, "{q}: {f:?}");
+    }
+    let f = h.find("train");
+    assert!(f.contains(&"seen two.jpg".into()) && f.iter().any(|f| f.starts_with("seen a film.mkv at 0:00")) && f.len() == 2, "{f:?}");
+    assert!(h.find("quick brown fox")[0].starts_with("text three.png  “The quick brown fox"));
+    assert!(h.find("zanzibar")[0].starts_with("text a film.mkv"));
+    // the small picture of a moment
+    let mut c = h.command(&["--serve"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    use std::io::{BufRead, Write};
+    let ask = format!("{{\"small\":\"{}\",\"at\":4}}\n", h.dir.join("home/a film.mkv").display());
+    c.stdin.as_mut().unwrap().write_all(ask.as_bytes()).unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(c.stdout.as_mut().unwrap()).read_line(&mut line).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(image::open(v["is"].as_str().unwrap()).unwrap().width(), 360);
+    drop(c.stdin.take());
+    assert!(c.wait().unwrap().success());
+}

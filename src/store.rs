@@ -1,0 +1,180 @@
+//! The index: every file, and for each its parts (a picture, a page, a moment
+//! of a film) with the words in it and what can be seen.
+
+use crate::eye::{Way, SIZE};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::path::Path;
+
+/// Another model or another way of reading: everything is looked at again.
+const VERSION: i32 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum Kind {
+    Folder = 0,
+    Other = 1,
+    Document = 2,
+    Picture = 3,
+    Music = 4,
+    Film = 5,
+}
+
+impl Kind {
+    pub fn from(n: i64) -> Kind {
+        [Kind::Folder, Kind::Other, Kind::Document, Kind::Picture, Kind::Music, Kind::Film].get(n as usize).copied().unwrap_or(Kind::Other)
+    }
+
+    pub fn name(self) -> &'static str {
+        ["folder", "other", "document", "picture", "music", "film"][self as usize]
+    }
+
+    pub fn of(name: &str) -> Kind {
+        let end = name.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
+        match end.as_str() {
+            "jpg" | "jpeg" | "jpe" | "png" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "avif" | "heic" | "heif" | "jxl" => Kind::Picture,
+            "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "mpg" | "mpeg" | "wmv" | "flv" | "ogv" | "3gp" | "mts" | "m2ts" => Kind::Film,
+            "mp3" | "flac" | "ogg" | "opus" | "m4a" | "wav" | "aac" | "wma" | "oga" | "aiff" => Kind::Music,
+            "pdf" | "txt" | "md" | "markdown" | "rst" | "org" | "tex" | "csv" | "tsv" | "srt" | "vtt" | "ics" | "vcf" | "html" | "htm" | "xhtml" | "docx" | "docm" | "dotx" | "xlsx" | "xlsm" | "pptx"
+            | "pptm" | "ppsx" | "odt" | "ott" | "ods" | "odp" | "odg" | "epub" => Kind::Document,
+            _ => Kind::Other,
+        }
+    }
+}
+
+/// A picture, a page, or a moment of a film.
+#[derive(Clone, Debug, Default)]
+pub struct Part {
+    /// seconds from the beginning of a film
+    pub at: Option<f64>,
+    pub way: Option<Way>,
+    pub words: String,
+}
+
+pub struct Todo {
+    pub id: i64,
+    pub path: String,
+    pub kind: Kind,
+    pub size: i64,
+    pub mtime: i64,
+    /// how far into the film it got
+    pub upto: f64,
+}
+
+pub fn err(e: rusqlite::Error) -> String {
+    format!("the index: {e}")
+}
+
+/// Words of scripts that are written without spaces are looked for sign by sign.
+pub fn spaced(text: &str) -> String {
+    let alone = |c: char| matches!(c as u32, 0x0E00..=0x0EFF | 0x1000..=0x109F | 0x1780..=0x17FF | 0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x3FFFF);
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if alone(c) {
+            out.extend([' ', c, ' ']);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A direction in a byte for each number: a search does not see the difference.
+pub fn pack(way: &Way) -> Vec<u8> {
+    let most = way.iter().fold(1e-9f32, |m, n| m.max(n.abs()));
+    way.iter().map(|n| (n / most * 127.0).round() as i8 as u8).collect()
+}
+
+pub struct Store(pub Connection);
+
+impl Store {
+    pub fn open(dir: &Path) -> Result<Store, String> {
+        crate::private_dir(dir)?;
+        let db = Connection::open(dir.join("index.db")).map_err(err)?;
+        let s = Store(db);
+        s.prepare().map_err(err)?;
+        Ok(s)
+    }
+
+    fn prepare(&self) -> rusqlite::Result<()> {
+        let db = &self.0;
+        db.busy_timeout(std::time::Duration::from_secs(20))?;
+        db.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
+        db.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
+        let has: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if has == VERSION {
+            return Ok(());
+        }
+        db.execute_batch(&format!(
+            "BEGIN IMMEDIATE;
+             DROP TABLE IF EXISTS texts; DROP TABLE IF EXISTS parts; DROP TABLE IF EXISTS files;
+             CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, parent TEXT NOT NULL, name TEXT NOT NULL,
+                 kind INTEGER NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL, ino INTEGER NOT NULL,
+                 done INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0, upto REAL NOT NULL DEFAULT 0);
+             CREATE INDEX by_parent ON files (parent);
+             CREATE INDEX to_do ON files (kind, mtime) WHERE done = 0;
+             CREATE TABLE parts (id INTEGER PRIMARY KEY, file INTEGER NOT NULL REFERENCES files ON DELETE CASCADE, at REAL, way BLOB, words TEXT NOT NULL);
+             CREATE INDEX by_file ON parts (file);
+             CREATE VIRTUAL TABLE texts USING fts5 (words, content = 'parts', content_rowid = 'id', tokenize = 'unicode61 remove_diacritics 2', prefix = '2 3');
+             CREATE TRIGGER part_new AFTER INSERT ON parts WHEN new.words != '' BEGIN INSERT INTO texts (rowid, words) VALUES (new.id, new.words); END;
+             CREATE TRIGGER part_gone AFTER DELETE ON parts WHEN old.words != '' BEGIN INSERT INTO texts (texts, rowid, words) VALUES ('delete', old.id, old.words); END;
+             PRAGMA user_version = {VERSION};
+             COMMIT;"
+        ))
+    }
+
+    /// What to look at next: what is quick first, and of that the newest.
+    /// `heavy`: also what takes long.
+    pub fn next(&self, heavy: bool) -> Result<Option<Todo>, String> {
+        let most = if heavy { Kind::Film } else { Kind::Music } as i64;
+        // (a file that ended this program twice is left alone)
+        self.0
+            .prepare_cached("SELECT id, path, kind, size, mtime, upto FROM files WHERE done = 0 AND tries < 2 AND kind <= ? ORDER BY kind, mtime DESC LIMIT 1")
+            .and_then(|mut s| {
+                s.query_row([most], |r| Ok(Todo { id: r.get(0)?, path: r.get(1)?, kind: Kind::from(r.get(2)?), size: r.get(3)?, mtime: r.get(4)?, upto: r.get(5)? })).optional()
+            })
+            .map_err(err)
+    }
+
+    pub fn begin(&self, t: &Todo) -> Result<(), String> {
+        if t.upto == 0.0 {
+            self.0.execute("DELETE FROM parts WHERE file = ?", [t.id]).map_err(err)?;
+        }
+        self.0.execute("UPDATE files SET tries = tries + 1 WHERE id = ?", [t.id]).map_err(err).map(|_| ())
+    }
+
+    /// Keeps parts, and that a film was seen up to there. False: the file is
+    /// gone or another one by now.
+    pub fn add(&mut self, t: &Todo, parts: &[Part], upto: f64) -> Result<bool, String> {
+        let mut work = || {
+            let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let same = tx.execute("UPDATE files SET tries = 0, upto = ? WHERE id = ? AND size = ? AND mtime = ?", params![upto, t.id, t.size, t.mtime])? == 1;
+            if same {
+                let mut new = tx.prepare_cached("INSERT INTO parts (file, at, way, words) VALUES (?, ?, ?, ?)")?;
+                for p in parts {
+                    new.execute(params![t.id, p.at, p.way.as_ref().map(pack), spaced(p.words.trim())])?;
+                }
+            }
+            tx.commit()?;
+            Ok(same)
+        };
+        work().map_err(err)
+    }
+
+    pub fn finish(&self, t: &Todo) -> Result<(), String> {
+        self.0.execute("UPDATE files SET done = 1, tries = 0, upto = 0 WHERE id = ? AND size = ? AND mtime = ?", params![t.id, t.size, t.mtime]).map_err(err).map(|_| ())
+    }
+
+    /// It was stopped, which is not the file's fault.
+    pub fn later(&self, t: &Todo) {
+        let _ = self.0.execute("UPDATE files SET tries = 0 WHERE id = ?", [t.id]);
+    }
+
+    /// For each kind: how many there are, and how many still have to be looked at.
+    pub fn counts(&self) -> Result<Vec<(Kind, i64, i64)>, String> {
+        let mut s = self.0.prepare("SELECT kind, count(*), sum(done = 0 AND tries < 2) FROM files GROUP BY kind").map_err(err)?;
+        let all = s.query_map([], |r| Ok((Kind::from(r.get(0)?), r.get(1)?, r.get(2)?))).map_err(err)?;
+        all.collect::<Result<_, _>>().map_err(err)
+    }
+}
+
+const _: () = assert!(SIZE == 768);

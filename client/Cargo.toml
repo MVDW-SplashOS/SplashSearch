@@ -1,0 +1,11 @@
+[package]
+name = "splash-search-client"
+version = "0.1.0"
+edition = "2021"
+description = "For apps: asks splash-search for files, by name and by what is in them"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/MVDW-SplashOS/SplashSearch"
+
+[dependencies]
+serde_json = "1"
+libc = "0.2"

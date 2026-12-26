@@ -1,0 +1,260 @@
+//! Which files there are in the home folder, and what changed since.
+
+use crate::store::{err, Kind, Store};
+use rusqlite::params;
+use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+/// More than this many files are not kept.
+const MOST: usize = 1_000_000;
+
+struct Seen {
+    path: String,
+    parent: String,
+    name: String,
+    kind: Kind,
+    size: i64,
+    mtime: i64,
+    ino: i64,
+    /// there is something to look at
+    look: bool,
+}
+
+struct Known {
+    id: i64,
+    kind: Kind,
+    size: i64,
+    mtime: i64,
+    ino: i64,
+}
+
+/// Folders that say so, or that programs fill and nobody looks into.
+fn closed(dir: &Path) -> bool {
+    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+    matches!(&*name, "node_modules" | "__pycache__" | "lost+found") || [".nomedia", ".trackerignore", "CACHEDIR.TAG", "pyvenv.cfg"].iter().any(|f| dir.join(f).exists())
+}
+
+/// The pictures of a program somebody works on are its icons and tests.
+fn project(home: &Path, dir: &Path) -> bool {
+    dir.ancestors().take_while(|d| *d != home && d.starts_with(home)).any(|d| d.join(".git").exists())
+}
+
+pub struct Walk {
+    home: PathBuf,
+    dev: u64,
+    watch: Option<Watch>,
+}
+
+impl Walk {
+    pub fn new(home: &Path) -> Result<Walk, String> {
+        let home = home.canonicalize().map_err(|e| format!("{}: {e}", home.display()))?;
+        let dev = home.metadata().map_err(|e| e.to_string())?.dev();
+        Ok(Walk { home, dev, watch: Watch::new() })
+    }
+
+    /// One folder: its files, and the folders in it.
+    fn list(&mut self, dir: &Path, project: bool, to: &mut Vec<Seen>) -> Vec<PathBuf> {
+        if let Some(w) = &mut self.watch {
+            // (before reading it: what comes in between is told)
+            w.add(dir);
+        }
+        let mut dirs = vec![];
+        let Some(parent) = dir.to_str() else { return dirs };
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = e.file_name();
+            let Some(name) = name.to_str().filter(|n| !n.starts_with('.') && !n.ends_with('~')) else { continue };
+            // (not of what a link points at)
+            let Ok(m) = e.metadata() else { continue };
+            let path = e.path();
+            let kind = if m.is_dir() {
+                if m.dev() != self.dev || closed(&path) {
+                    continue;
+                }
+                dirs.push(path.clone());
+                Kind::Folder
+            } else if m.is_file() && ![".part", ".crdownload", ".tmp", ".swp"].iter().any(|e| name.ends_with(e)) {
+                Kind::of(name)
+            } else {
+                continue;
+            };
+            let look = kind >= Kind::Document && m.size() > 0 && (kind == Kind::Document || !project);
+            let mtime = m.mtime().saturating_mul(1_000_000_000).saturating_add(m.mtime_nsec());
+            to.push(Seen { path: format!("{}/{name}", parent.trim_end_matches('/')), parent: parent.into(), name: name.to_lowercase(), kind, size: m.size() as i64, mtime, ino: m.ino() as i64, look });
+        }
+        dirs
+    }
+
+    /// Brings the index up to date with these folders, or with all of them.
+    pub fn sync(&mut self, store: &mut Store, only: Option<&HashSet<PathBuf>>) -> Result<(), String> {
+        let mut known: HashMap<String, Known> = HashMap::new();
+        let mut read = |sql: &str, with: &[&dyn rusqlite::ToSql]| -> rusqlite::Result<()> {
+            let mut s = store.0.prepare_cached(sql)?;
+            let mut rows = s.query(with)?;
+            while let Some(r) = rows.next()? {
+                known.insert(r.get(0)?, Known { id: r.get(1)?, kind: Kind::from(r.get(2)?), size: r.get(3)?, mtime: r.get(4)?, ino: r.get(5)? });
+            }
+            Ok(())
+        };
+        const ROW: &str = "SELECT path, id, kind, size, mtime, ino FROM files";
+        let mut todo = vec![];
+        match only {
+            None => {
+                read(ROW, &[]).map_err(err)?;
+                todo.push(self.home.clone());
+            }
+            Some(dirs) => {
+                for d in dirs {
+                    let Some(p) = d.to_str().filter(|_| *d == self.home || d.starts_with(&self.home)) else { continue };
+                    read(&format!("{ROW} WHERE parent = ?"), &[&p]).map_err(err)?;
+                    // (one that is hidden, closed or gone has nothing to show)
+                    let shown = d.is_dir() && d.ancestors().take_while(|a| *a != self.home).all(|a| !a.file_name().unwrap_or_default().as_bytes().starts_with(b".") && !closed(a));
+                    if shown {
+                        todo.push(d.clone());
+                    } else {
+                        read(&format!("{ROW} WHERE path > ? || '/' AND path < ? || '0'"), &[&p, &p]).map_err(err)?;
+                    }
+                }
+                // what was below a folder that is no longer there
+                let gone: Vec<String> = known.iter().filter(|(p, k)| k.kind == Kind::Folder && !Path::new(p).is_dir()).map(|(p, _)| p.clone()).collect();
+                let mut read = |p: &String| -> rusqlite::Result<()> {
+                    let mut s = store.0.prepare_cached(&format!("{ROW} WHERE path > ? || '/' AND path < ? || '0'"))?;
+                    let mut rows = s.query([p, p])?;
+                    while let Some(r) = rows.next()? {
+                        known.insert(r.get(0)?, Known { id: r.get(1)?, kind: Kind::from(r.get(2)?), size: r.get(3)?, mtime: r.get(4)?, ino: r.get(5)? });
+                    }
+                    Ok(())
+                };
+                gone.iter().try_for_each(&mut read).map_err(err)?;
+            }
+        }
+        let mut now = vec![];
+        let mut been = HashSet::new();
+        while let Some(d) = todo.pop() {
+            if now.len() > MOST || !been.insert(d.clone()) {
+                continue;
+            }
+            let p = project(&self.home, &d);
+            for sub in self.list(&d, p, &mut now) {
+                if only.is_none() || sub.to_str().is_some_and(|s| !known.contains_key(s)) {
+                    todo.push(sub);
+                }
+            }
+        }
+        let mut new = vec![];
+        let mut other = vec![];
+        for s in now {
+            match known.remove(&s.path) {
+                None => new.push(s),
+                Some(k) if k.kind != s.kind || (s.kind != Kind::Folder && (k.size, k.mtime) != (s.size, s.mtime)) => other.push((k.id, s)),
+                Some(_) => {}
+            }
+        }
+        if new.is_empty() && other.is_empty() && known.is_empty() {
+            return Ok(());
+        }
+        // the same file at another place needs no second look
+        let mut moved: HashMap<(i64, Kind), (i64, Known)> = known.into_values().map(|k| ((k.ino, k.kind), (k.id, k))).collect();
+        let work = || -> rusqlite::Result<()> {
+            let tx = store.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            {
+                let mut put = tx.prepare_cached("INSERT OR REPLACE INTO files (path, parent, name, kind, size, mtime, ino, done) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")?;
+                let mut change = tx.prepare_cached("UPDATE files SET kind = ?, size = ?, mtime = ?, ino = ?, done = ?, tries = 0, upto = 0 WHERE id = ?")?;
+                let mut shift = tx.prepare_cached("UPDATE OR REPLACE files SET path = ?, parent = ?, name = ? WHERE id = ?")?;
+                let mut old = tx.prepare_cached("DELETE FROM parts WHERE file = ?")?;
+                let mut gone = tx.prepare_cached("DELETE FROM files WHERE id = ?")?;
+                for s in new {
+                    let same = moved.get(&(s.ino, s.kind)).is_some_and(|(_, k)| s.kind == Kind::Folder || (k.size, k.mtime) == (s.size, s.mtime));
+                    if let Some((id, _)) = same.then(|| moved.remove(&(s.ino, s.kind))).flatten() {
+                        shift.execute(params![s.path, s.parent, s.name, id])?;
+                    } else {
+                        put.execute(params![s.path, s.parent, s.name, s.kind as i64, s.size, s.mtime, s.ino, !s.look])?;
+                    }
+                }
+                for (id, s) in other {
+                    change.execute(params![s.kind as i64, s.size, s.mtime, s.ino, !s.look, id])?;
+                    if !s.look {
+                        old.execute([id])?;
+                    }
+                }
+                for (id, _) in moved.values() {
+                    gone.execute([id])?;
+                }
+            }
+            tx.commit()
+        };
+        work().map_err(err)
+    }
+
+    /// Folders in which something changed, after waiting for it at most this
+    /// long. None: something was missed, or cannot be told; look everywhere.
+    pub fn changed(&mut self, wait: std::time::Duration) -> Option<HashSet<PathBuf>> {
+        match &mut self.watch {
+            Some(w) => w.changed(wait),
+            None => {
+                std::thread::sleep(wait);
+                Some(HashSet::new())
+            }
+        }
+    }
+
+    /// Every change is told.
+    pub fn sees_all(&self) -> bool {
+        self.watch.as_ref().is_some_and(|w| !w.full)
+    }
+}
+
+/// inotify, a watch for each folder.
+struct Watch {
+    fd: OwnedFd,
+    dirs: HashMap<i32, PathBuf>,
+    /// there may be no more watches
+    full: bool,
+}
+
+impl Watch {
+    fn new() -> Option<Watch> {
+        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+        (fd >= 0).then(|| Watch { fd: unsafe { OwnedFd::from_raw_fd(fd) }, dirs: HashMap::new(), full: false })
+    }
+
+    fn add(&mut self, dir: &Path) {
+        const WHAT: u32 = libc::IN_CLOSE_WRITE | libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO | libc::IN_ONLYDIR | libc::IN_DONT_FOLLOW;
+        let Ok(p) = CString::new(dir.as_os_str().as_bytes()) else { return };
+        let n = unsafe { libc::inotify_add_watch(self.fd.as_raw_fd(), p.as_ptr(), WHAT) };
+        if n >= 0 {
+            self.dirs.insert(n, dir.to_path_buf());
+        } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOSPC) {
+            self.full = true;
+        }
+    }
+
+    fn changed(&mut self, wait: std::time::Duration) -> Option<HashSet<PathBuf>> {
+        let mut out = HashSet::new();
+        let mut p = libc::pollfd { fd: self.fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        if unsafe { libc::poll(&mut p, 1, wait.as_millis().min(i32::MAX as u128) as i32) } <= 0 {
+            return Some(out);
+        }
+        let (mut buffer, mut missed) = (vec![0u8; 1 << 16], false);
+        loop {
+            let n = unsafe { libc::read(p.fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+            let Some(mut b) = usize::try_from(n).ok().filter(|n| *n > 0).and_then(|n| buffer.get(..n)) else { break };
+            while b.len() >= 16 {
+                let number = |at: usize| u32::from_ne_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+                let (wd, mask, long) = (number(0) as i32, number(4), number(12) as usize);
+                let name = &b[16..(16 + long).min(b.len())];
+                missed |= mask & libc::IN_Q_OVERFLOW != 0;
+                if mask & libc::IN_IGNORED != 0 {
+                    self.dirs.remove(&wd);
+                } else if let Some(d) = self.dirs.get(&wd).filter(|_| !name.starts_with(b".") || name.starts_with(b".nomedia") || name.starts_with(b".trackerignore")) {
+                    out.insert(d.clone());
+                }
+                b = &b[(16 + long).min(b.len())..];
+            }
+        }
+        (!missed).then_some(out)
+    }
+}

@@ -1,0 +1,85 @@
+use splash_search::query::{together, Query};
+use splash_search::store::Store;
+use splash_search::{data, scan, serve};
+use std::process::ExitCode;
+use std::sync::atomic::Ordering::Relaxed;
+
+const USAGE: &str = "usage: splash-search WORDS…       files with these words in their name or in them, or that show them
+       splash-search --scan        look at what is new now, and tell about it
+       splash-search --watch       the same, quietly, and go on with what changes
+       splash-search --status      how far it is
+       splash-search --serve       answer an app (see client/)";
+
+extern "C" fn stop(_: libc::c_int) {
+    // (a second time: at once)
+    if scan::STOP.swap(true, Relaxed) {
+        unsafe { libc::_exit(1) };
+    }
+}
+
+/// Everything else on this computer goes first, and half of the processors
+/// stay free.
+fn be_gentle() {
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+        let p: libc::sched_param = std::mem::zeroed();
+        libc::sched_setscheduler(0, libc::SCHED_IDLE, &p);
+        // (idle, for the disk; the programs it starts get the same)
+        libc::syscall(libc::SYS_ioprio_set, 1, 0, 3 << 13);
+    }
+    let half = std::thread::available_parallelism().map_or(1, |n| n.get()).div_ceil(2).min(8);
+    if std::env::var_os("RTEN_NUM_THREADS").is_none() {
+        std::env::set_var("RTEN_NUM_THREADS", half.to_string());
+    }
+    std::env::set_var("SPLASH_OCR_GENTLE", "1");
+}
+
+fn look(forever: bool) -> Result<(), String> {
+    be_gentle();
+    for s in [libc::SIGTERM, libc::SIGINT] {
+        unsafe { libc::signal(s, stop as extern "C" fn(libc::c_int) as libc::sighandler_t) };
+    }
+    let home = std::env::var_os("HOME").ok_or("no home folder")?;
+    scan::run(home.as_ref(), forever, !forever)
+}
+
+fn status() -> Result<(), String> {
+    for (kind, all, todo) in Store::open(&data())?.counts()? {
+        println!("{:9} {all:8}{}", kind.name(), if todo > 0 { format!("  ({todo} to look at)") } else { String::new() });
+    }
+    Ok(())
+}
+
+fn find(q: &str) -> Result<(), String> {
+    let mut query = Query::new(Store::open(&data())?);
+    let words = query.words(q, None, 40)?;
+    let seen = serve::reader().and_then(|r| query.seen(&r.way(q)?, None, 40)).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        vec![]
+    });
+    for f in together(words, seen, 40) {
+        let at = f.at.map(|a| format!(" at {}:{:02}", a as u64 / 60, a as u64 % 60)).unwrap_or_default();
+        println!("{:4.2} {} {}{at}{}", f.score, f.why, f.path, if f.text.is_empty() { String::new() } else { format!("  “{}”", f.text) });
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let r = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["--scan"] => look(false),
+        ["--watch"] => look(true),
+        ["--status"] => status(),
+        ["--serve"] => serve::serve(),
+        [] => Err(USAGE.into()),
+        [a, ..] if a.starts_with("--") => Err(USAGE.into()),
+        _ => find(&args.join(" ")),
+    };
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
