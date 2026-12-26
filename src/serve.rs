@@ -1,10 +1,10 @@
 //! Answers an app that has this program running while somebody searches: a
 //! line of JSON for each question, one or two for each answer.
 
-use crate::eye::Reader;
+use crate::eye::{Reader, Way};
 use crate::picture;
 use crate::query::{place, together, Found, Query};
-use crate::store::{Kind, Store};
+use crate::store::{is_code, Kind, Store};
 use crate::film;
 use image::imageops::FilterType;
 use serde_json::{json, Value};
@@ -68,6 +68,37 @@ pub fn small(file: &Path, at: Option<f64>) -> Option<PathBuf> {
     Some(to)
 }
 
+/// Everything that is found, for those that were found by the words already;
+/// and other words, when it is for those. `reader`: also what can be seen.
+pub fn all(query: &mut Query, reader: Option<&Reader>, q: &str, words: Vec<Found>, below: Option<&str>, most: usize) -> (Vec<Found>, Option<String>) {
+    let complain = |e: String| eprintln!("splash-search: {e}");
+    let way = |q: &str| reader.and_then(|r| r.way(q.trim()).map_err(complain).ok());
+    let look = |query: &mut Query, w: Option<Way>| w.and_then(|w| query.seen(&w, below, most).map_err(complain).ok()).unwrap_or_default();
+    let seen = look(query, way(q));
+    let code = |f: &Found| is_code(f.path.rsplit('/').next().unwrap_or_default());
+    // it is a word, as sure as can be
+    if words.iter().any(|w| w.why != "text" && w.why != "seen") {
+        return (together(words, seen, most), None);
+    }
+    let Some(meant) = query.meant(q) else { return (together(words, seen, most), None) };
+    let more = look(query, way(&meant));
+    let more = together(query.words(&meant, below, most).map_err(complain).unwrap_or_default(), more, most);
+    if more.is_empty() {
+        return (together(words, seen, most), None);
+    }
+    // what was typed is never left out: documents that say it come first, but
+    // source code and pictures that look a little like it last
+    let (code, mut found): (Vec<_>, Vec<_>) = words.into_iter().partition(code);
+    let mut new = false;
+    for f in more.into_iter().map(|f| (f, true)).chain(seen.into_iter().chain(code).map(|f| (f, false))) {
+        if found.len() < most && !found.iter().any(|o| o.path == f.0.path) {
+            found.push(f.0);
+            new |= f.1;
+        }
+    }
+    (found, new.then_some(meant))
+}
+
 fn make_room() {
     let mut all: Vec<_> = std::fs::read_dir(crate::cache()).into_iter().flatten().flatten().filter_map(|f| Some((f.metadata().ok()?.modified().ok()?, f.path()))).collect();
     if all.len() > KEPT {
@@ -86,7 +117,8 @@ struct Asked {
 
 /// `{"n", "q", "below", "most"}` is answered with `{"n", "found", "last", "scanning"}`,
 /// first by the words and then (`last`) with what can be seen; `scanning`: there are
-/// files that were not looked at yet. A question ends the wait for small pictures that
+/// files that were not looked at yet; `meant`: also those for these words,
+/// as what was typed looks like a mistake. A question ends the wait for small pictures that
 /// were asked for before it; `{"small", "at"}` with the same and
 /// `"is"`, a file or null.
 pub fn serve() -> Result<(), String> {
@@ -157,7 +189,7 @@ pub fn serve() -> Result<(), String> {
         let below = below.as_deref();
         let most = v["most"].as_u64().unwrap_or(60) as usize;
         let scanning = query.scanning();
-        let answer = |f: &[Found], last: bool| say(json!({"n": v["n"], "found": f.iter().map(|f| named(f, below, given)).collect::<Vec<_>>(), "last": last, "scanning": last && scanning}));
+        let answer = |f: &[Found], last: bool, meant: Option<String>| say(json!({"n": v["n"], "found": f.iter().map(|f| named(f, below, given)).collect::<Vec<_>>(), "last": last, "scanning": last && scanning, "meant": meant}));
         if !crate::Settings::load().on {
             if !say(json!({"n": v["n"], "found": [], "last": true, "scanning": false})) {
                 return Ok(());
@@ -169,10 +201,17 @@ pub fn serve() -> Result<(), String> {
             vec![]
         });
         let look = shows(q) && crate::eyes();
-        if !answer(&words, !look) {
+        if look && !answer(&words, false, None) {
             return Ok(());
         }
-        if !look || newer() {
+        if newer() {
+            continue;
+        }
+        if !look {
+            let (found, meant) = all(&mut query, None, q, words, below, most);
+            if !answer(&found, true, meant) {
+                return Ok(());
+            }
             continue;
         }
         if let Some(o) = opening.take() {
@@ -184,10 +223,7 @@ pub fn serve() -> Result<(), String> {
         if newer() {
             continue;
         }
-        let seen = reader.as_ref().map(|r: &Reader| r.way(q.trim()).and_then(|w| query.seen(&w, below, most))).unwrap_or(Ok(vec![])).unwrap_or_else(|e| {
-            eprintln!("splash-search: {e}");
-            vec![]
-        });
-        answer(&together(words, seen, most), true);
+        let (found, meant) = all(&mut query, reader.as_ref(), q, words, below, most);
+        answer(&found, true, meant);
     }
 }

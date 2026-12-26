@@ -6,7 +6,7 @@ use crate::film::Glance;
 use crate::picture::open;
 use crate::store::{Kind, Part, Store, Todo, TAGS_READ};
 use crate::walk::Walk;
-use crate::{content, film};
+use crate::{content, film, tags};
 use image::{imageops, RgbImage};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -18,6 +18,10 @@ pub static STOP: AtomicBool = AtomicBool::new(false);
 
 /// The model that sees.
 pub const EYE: &str = "vision_model_fp16.onnx";
+
+/// How a picture is cut up, for what is small in it: so many parts next to
+/// each other and above each other, and how much of the picture each has.
+const CUTS: [(u32, f32); 3] = [(2, 0.6), (3, 0.4), (4, 0.3)];
 
 /// Smaller pictures are icons.
 const SMALL: u32 = 64;
@@ -44,8 +48,9 @@ impl Default for Looker {
 }
 
 impl Looker {
-    /// The whole picture and its parts, for what is small in it.
-    fn ways(&mut self, p: &RgbImage, parts: bool) -> Result<Vec<Way>, String> {
+    /// The whole picture and, for what is small in it, its parts, cut up in
+    /// the first so many ways.
+    fn ways(&mut self, p: &RgbImage, cuts: usize, go: &mut dyn FnMut() -> bool) -> Result<Vec<Way>, String> {
         if self.eye.is_none() {
             self.eye = Some(Eye::open(&crate::models().join(EYE))?);
         }
@@ -53,20 +58,30 @@ impl Looker {
         let eye = self.eye.as_ref().ok_or("no model")?;
         let mut out = vec![eye.look(p)?];
         let (w, h) = p.dimensions();
-        if parts && w.min(h) >= 300 {
-            let (cw, ch) = (w * 6 / 10, h * 6 / 10);
-            for (x, y) in [(0, 0), (w - cw, 0), (0, h - ch), (w - cw, h - ch)] {
-                out.push(eye.look(&imageops::crop_imm(p, x, y, cw, ch).to_image())?);
+        if w.min(h) >= 300 {
+            for (n, part) in &CUTS[..cuts] {
+                let (cw, ch) = ((w as f32 * part) as u32, (h as f32 * part) as u32);
+                for (y, x) in (0..*n).flat_map(|y| (0..*n).map(move |x| (y, x))) {
+                    if !go() {
+                        return Err(STOPPED.into());
+                    }
+                    let (x, y) = ((w - cw) * x / (n - 1), (h - ch) * y / (n - 1));
+                    out.push(eye.look(&imageops::crop_imm(p, x, y, cw, ch).to_image())?);
+                }
             }
         }
         Ok(out)
     }
 
-    fn picture(&mut self, p: &RgbImage, at: Option<f64>, words: String) -> Result<Vec<Part>, String> {
-        let mut ways = self.ways(p, at.is_none())?.into_iter();
-        let mut out = vec![Part { at, way: ways.next(), words }];
-        out.extend(ways.map(|w| Part { at, way: Some(w), words: String::new() }));
-        Ok(out)
+    fn moment(&mut self, p: &RgbImage, at: f64, words: String) -> Result<Part, String> {
+        let way = self.ways(p, 0, &mut || true)?.pop();
+        Ok(Part { at: Some(at), way, words, ..Part::default() })
+    }
+
+    /// What it shows, as tags, with all there is to see from close by.
+    pub fn tags(&mut self, p: &RgbImage) -> Result<Vec<&'static str>, String> {
+        let ways = self.ways(p, CUTS.len(), &mut || !stopped())?;
+        Ok(tags::of(&ways).into_iter().map(|t| t.0).collect())
     }
 
     /// `go`: waits while the computer has something better to do. False: there
@@ -81,7 +96,12 @@ impl Looker {
             Kind::Picture => {
                 let p = open(path)?;
                 if p.width().min(p.height()) >= SMALL {
-                    let parts = self.picture(&p, None, words(&p)?)?;
+                    let mut words = words(&p)?;
+                    let ways = self.ways(&p, CUTS.len(), &mut || go(Kind::Picture))?;
+                    let mut tags = tags::of(&ways);
+                    // (the small parts are for the tags: any part looks a
+                    // little like anything)
+                    let parts: Vec<Part> = ways.into_iter().take(5).map(|w| Part { way: Some(w), words: std::mem::take(&mut words), tags: std::mem::take(&mut tags), ..Part::default() }).collect();
                     store.add(t, &parts, 0.0)?;
                 }
             }
@@ -113,20 +133,22 @@ impl Looker {
             if !glance.as_ref().is_some_and(|o| o.like(&g)) {
                 glance = Some(g);
                 let words = words(&p)?;
-                let mut now = self.picture(&p, Some(at), words)?;
-                if now[0].words == said {
-                    now[0].words.clear();
+                let mut now = self.moment(&p, at, words)?;
+                if now.words == said {
+                    now.words.clear();
                 } else {
-                    said = now[0].words.clone();
+                    said = now.words.clone();
                 }
                 // the same scene from a little further on says nothing new
                 let same = |a: &Way, b: &Way| a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>() > 0.96;
-                if way.as_ref().zip(now[0].way.as_ref()).is_some_and(|(a, b)| same(a, b)) {
-                    now[0].way = None;
+                if way.as_ref().zip(now.way.as_ref()).is_some_and(|(a, b)| same(a, b)) {
+                    now.way = None;
                 } else {
-                    way = now[0].way.clone();
+                    way = now.way.clone();
                 }
-                parts.extend(now.into_iter().filter(|p| p.way.is_some() || !p.words.is_empty()));
+                if now.way.is_some() || !now.words.is_empty() {
+                    parts.push(now);
+                }
             }
             // so that a long one goes on where it was
             if kept.elapsed() > Duration::from_secs(20) {
@@ -214,6 +236,10 @@ pub fn run(settings: &crate::Settings, forever: bool, talk: bool) -> Result<(), 
     let mut walk = Walk::new(&settings.folders, &settings.without);
     walk.sync(&mut store, None)?;
     store.listed()?;
+    let old = store.renew(eyes)?;
+    if talk && old > 0 {
+        println!("{old} files are looked at again: more can be found in them now");
+    }
     let (mut all, mut looker) = (Instant::now(), Looker::default());
     let mut dirty: HashSet<PathBuf> = HashSet::new();
     let mut since = Instant::now();
@@ -266,4 +292,25 @@ pub fn run(settings: &crate::Settings, forever: bool, talk: bool) -> Result<(), 
         }
     }
     Ok(())
+}
+
+/// What a picture shows, the surest first. (Nothing is kept: only the
+/// scanner writes, when it is its turn.)
+pub fn tags(file: &Path) -> Result<Vec<String>, String> {
+    use std::os::unix::fs::MetadataExt;
+    if Kind::of(&file.file_name().unwrap_or_default().to_string_lossy()) != Kind::Picture {
+        return Ok(vec![]);
+    }
+    let m = file.metadata().map_err(|e| format!("{}: {e}", file.display()))?;
+    let folder = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let path = format!("{}/{}", crate::query::place(&folder.to_string_lossy()), file.file_name().unwrap_or_default().to_string_lossy());
+    let known = Store::open(&crate::data())?.tags(&path, m.size() as i64, m.mtime().saturating_mul(1_000_000_000).saturating_add(m.mtime_nsec()))?;
+    if let Some(t) = known {
+        return Ok(t);
+    }
+    let p = open(file)?;
+    if p.width().min(p.height()) < SMALL {
+        return Ok(vec![]);
+    }
+    Ok(Looker::default().tags(&p)?.into_iter().map(Into::into).collect())
 }

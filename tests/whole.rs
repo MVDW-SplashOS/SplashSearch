@@ -214,6 +214,66 @@ fn as_somebody_wants_it() {
 }
 
 #[test]
+fn tags_and_mistakes() {
+    let h = Home::new("tags");
+    let cat = h.put("Pictures/one.jpg", photo("cat.jpg"));
+    h.put("Pictures/two.jpg", photo("train.jpg"));
+    h.put("Umbrella plan.txt", "the rhubarb is ripe");
+    h.put("letter.txt", "more rhubarb");
+    h.put("mail.txt", "I will recieve it");
+    for i in 0..10 {
+        h.put(&format!("mails/{i}.txt"), "you receive this");
+    }
+    // (every mistake is somewhere in source code)
+    h.put("words.py", "['rhubrab', 'umberlla', 'nowheer']");
+    let tags = |p: &Path| {
+        let out = h.command(&["--tags", p.to_str().unwrap()]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().lines().map(String::from).collect::<Vec<_>>()
+    };
+    // one that was not looked at yet, or is no part of the index: now
+    let now = tags(&cat);
+    assert!(now.len() > 20 && now.contains(&"cat".into()) && now.contains(&"animal".into()) && !now.contains(&"train".into()), "{now:?}");
+    h.scan();
+    assert_eq!(tags(&cat), now);
+    assert!(tags(&h.dir.join("home/letter.txt")).is_empty());
+    assert!(h.find("animal").contains(&"seen Pictures/one.jpg".into()));
+    // one's own come first, and nothing has to be looked at again
+    match splash_search_client::add_tags(&cat, "Oma's Minoes, rhubarb") {
+        Ok(_) => {
+            assert_eq!(h.scan(), "");
+            assert_eq!(h.find("minoes"), ["tag Pictures/one.jpg"]);
+            assert_eq!(h.find("rhubarb")[0], "tag Pictures/one.jpg");
+            assert_eq!(h.find("mineos"), ["“minoes”:", "tag Pictures/one.jpg"]);
+            splash_search_client::remove_tag(&cat, "oma's minoes").unwrap();
+            splash_search_client::remove_tag(&cat, "rhubarb").unwrap();
+            h.scan();
+            assert!(!h.find("minoes").contains(&"tag Pictures/one.jpg".into()));
+        }
+        // (a disk that keeps none)
+        Err(e) => eprintln!("no tags of one's own here: {e}"),
+    }
+    // not typed quite right: in files, in a name, and both; the source code last
+    let f = h.find("rhubrab");
+    assert!(f[0] == "“rhubarb”:" && f.len() == 4 && f[3].starts_with("text words.py"), "{f:?}");
+    assert_eq!(h.find("umberlla")[..2], ["“umbrella”:", "name Umbrella plan.txt"]);
+    assert_eq!(h.find("umbrela rhubarb")[..2], ["“umbrella rhubarb”:", "text Umbrella plan.txt"]);
+    // the mistake is somewhere: that first, and then what was meant
+    let f = h.find("recieve");
+    assert!(f[0] == "“receive”:" && f[1].starts_with("text mail.txt") && f[2].starts_with("text mails/") && f.len() == 12, "{f:?}");
+    // right, or no word at all
+    for q in ["rhubarb", "kat", "trein", "nowheer", "qqqqqq", "2026", "one.jpg"] {
+        assert!(!h.find(q).iter().any(|f| f.starts_with('“')), "{q}: {:?}", h.find(q));
+    }
+    // looked at again when somebody asks
+    assert!(h.command(&["--rescan", cat.parent().unwrap().to_str().unwrap()]).status().unwrap().success());
+    let again = h.scan();
+    assert!(again.lines().count() == 2 && again.contains("one.jpg") && again.contains("two.jpg"), "{again}");
+    assert!(!h.command(&["--rescan", "/none"]).output().unwrap().status.success());
+    assert_eq!(h.scan(), "");
+}
+
+#[test]
 fn what_takes_no_model_goes_first() {
     let h = Home::new("order");
     for n in ["a.jpg", "b.jpg"] {

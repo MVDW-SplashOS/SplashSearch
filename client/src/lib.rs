@@ -2,7 +2,10 @@
 //! GTK: the apps have different versions. The answers come on a thread of
 //! their own.
 
+mod own;
 mod settings;
+pub mod typo;
+pub use own::{add_tags, neat, own_tags, remove_tag, same};
 pub use settings::{home, Settings};
 
 use serde_json::{json, Value};
@@ -25,6 +28,8 @@ pub enum Kind {
 pub enum Why {
     /// the words are in its name
     Name,
+    /// or in a tag somebody gave it
+    Tag,
     /// or in the file
     Text,
     /// or it shows what they say
@@ -47,7 +52,9 @@ pub enum Answer {
     /// To the question with that number. Not `last`: what can be seen in
     /// pictures comes after it, with these again.
     /// `scanning` (with the last): not every file was looked at yet.
-    Found { n: u64, found: Vec<Found>, last: bool, scanning: bool },
+    /// `meant`: what was typed looks like a mistake; those for these words are
+    /// there too.
+    Found { n: u64, found: Vec<Found>, last: bool, scanning: bool, meant: Option<String> },
     /// A small picture of a file (a PNG), if there is one.
     Small { path: PathBuf, at: Option<f64>, is: Option<PathBuf> },
 }
@@ -67,6 +74,17 @@ pub fn installed() -> bool {
         return p.exists();
     }
     std::env::var_os("PATH").is_some_and(|all| std::env::split_paths(&all).any(|d| d.join(&p).exists()))
+}
+
+/// What can be seen in a picture, the surest first, as words it is found by.
+/// Takes seconds for one that was not looked at before. Empty when nobody
+/// wants pictures to be looked at.
+pub fn seen_tags(file: &Path) -> Vec<String> {
+    if !available() {
+        return vec![];
+    }
+    let out = Command::new(program()).arg("--tags").arg(file).stdin(Stdio::null()).stderr(Stdio::null()).output();
+    out.map(|o| String::from_utf8_lossy(&o.stdout).lines().map(Into::into).collect()).unwrap_or_default()
 }
 
 /// The program, for as long as somebody searches.
@@ -140,6 +158,7 @@ fn parse(line: &str) -> Option<Answer> {
             },
             why: match f["why"].as_str()? {
                 "name" => Why::Name,
+                "tag" => Why::Tag,
                 "text" => Why::Text,
                 _ => Why::Seen,
             },
@@ -147,7 +166,7 @@ fn parse(line: &str) -> Option<Answer> {
             text: f["text"].as_str().unwrap_or_default().into(),
         })
     };
-    Some(Answer::Found { n: v["n"].as_u64()?, found: v["found"].as_array()?.iter().filter_map(one).collect(), last: v["last"].as_bool().unwrap_or(true), scanning: v["scanning"].as_bool().unwrap_or(false) })
+    Some(Answer::Found { n: v["n"].as_u64()?, found: v["found"].as_array()?.iter().filter_map(one).collect(), last: v["last"].as_bool().unwrap_or(true), scanning: v["scanning"].as_bool().unwrap_or(false), meant: v["meant"].as_str().map(Into::into) })
 }
 
 #[cfg(test)]
@@ -156,8 +175,8 @@ mod tests {
 
     #[test]
     fn answers() {
-        let a = parse(r#"{"n":3,"found":[{"path":"/a/b.mp4","kind":"film","why":"seen","at":12.0,"text":"","score":1.4},{"path":"/c"}],"last":true,"scanning":true}"#).unwrap();
-        assert_eq!(a, Answer::Found { n: 3, found: vec![Found { path: "/a/b.mp4".into(), kind: Kind::Film, why: Why::Seen, at: Some(12.0), text: String::new() }], last: true, scanning: true });
+        let a = parse(r#"{"n":3,"found":[{"path":"/a/b.mp4","kind":"film","why":"seen","at":12.0,"text":"","score":1.4},{"path":"/c"}],"last":true,"scanning":true,"meant":"cat"}"#).unwrap();
+        assert_eq!(a, Answer::Found { n: 3, found: vec![Found { path: "/a/b.mp4".into(), kind: Kind::Film, why: Why::Seen, at: Some(12.0), text: String::new() }], last: true, scanning: true, meant: Some("cat".into()) });
         assert_eq!(parse(r#"{"small":"/a","at":null,"is":"/b.png"}"#), Some(Answer::Small { path: "/a".into(), at: None, is: Some("/b.png".into()) }));
         assert_eq!(parse("nothing"), None);
     }

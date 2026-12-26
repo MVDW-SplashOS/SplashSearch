@@ -1,13 +1,14 @@
 //! The index: every file, and for each its parts (a picture, a page, a moment
 //! of a film) with the words in it and what can be seen.
 
+use crate::again::{by, mark};
 use crate::eye::{Way, SIZE};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// Another model or another way of reading: everything is looked at again.
-const VERSION: i32 = 1;
+const VERSION: i32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
@@ -67,6 +68,8 @@ pub struct Part {
     pub at: Option<f64>,
     pub way: Option<Way>,
     pub words: String,
+    /// what it shows, of the words in `data/tags.txt`, and how surely (0 to 1)
+    pub tags: Vec<(&'static str, f32)>,
 }
 
 pub struct Todo {
@@ -110,6 +113,10 @@ pub fn pack(way: &Way) -> Vec<u8> {
     way.iter().map(|n| (n / most * 127.0).round() as i8 as u8).collect()
 }
 
+/// What pictures show. Those somebody gave a file are in `files.own`.
+const TAGS: &str = "CREATE TABLE tags (file INTEGER NOT NULL REFERENCES files ON DELETE CASCADE, tag TEXT NOT NULL, sure REAL NOT NULL, PRIMARY KEY (file, tag)) WITHOUT ROWID;
+    CREATE INDEX by_tag ON tags (tag);";
+
 pub struct Store(pub Connection);
 
 impl Store {
@@ -141,11 +148,25 @@ impl Store {
         if right()? {
             return Ok(());
         }
+        if tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))? == 1 {
+            // what was found stays; pictures had no tags yet (`again.rs`)
+            tx.execute_batch(&format!(
+                "ALTER TABLE files ADD COLUMN own TEXT NOT NULL DEFAULT ''; ALTER TABLE files ADD COLUMN ctime INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE files ADD COLUMN by INTEGER NOT NULL DEFAULT 0; ALTER TABLE files ADD COLUMN mark INTEGER; {TAGS}
+                 UPDATE files SET by = 1 WHERE kind = 3 AND done = 1 AND id IN (SELECT file FROM parts);
+                 PRAGMA user_version = {VERSION};"
+            ))?;
+            for kind in [Kind::Document, Kind::Music, Kind::Film] {
+                tx.execute("UPDATE files SET by = ? WHERE kind = ? AND id IN (SELECT file FROM parts)", params![by(kind), kind as i64])?;
+            }
+            return tx.commit();
+        }
         tx.execute_batch(&format!(
-            "DROP TABLE IF EXISTS texts; DROP TABLE IF EXISTS parts; DROP TABLE IF EXISTS files;
+            "DROP TABLE IF EXISTS tags; DROP TABLE IF EXISTS texts; DROP TABLE IF EXISTS parts; DROP TABLE IF EXISTS files;
              CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, parent TEXT NOT NULL, name TEXT NOT NULL,
                  kind INTEGER NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL, ino INTEGER NOT NULL,
-                 done INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0, upto REAL NOT NULL DEFAULT 0);
+                 done INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0, upto REAL NOT NULL DEFAULT 0, own TEXT NOT NULL DEFAULT '',
+                 ctime INTEGER NOT NULL DEFAULT 0, by INTEGER NOT NULL DEFAULT 0, mark INTEGER);
              CREATE INDEX by_parent ON files (parent);
              CREATE INDEX to_do ON files (kind, mtime) WHERE done = 0;
              CREATE TABLE parts (id INTEGER PRIMARY KEY, file INTEGER NOT NULL REFERENCES files ON DELETE CASCADE, at REAL, way BLOB, words TEXT NOT NULL);
@@ -153,6 +174,7 @@ impl Store {
              CREATE VIRTUAL TABLE texts USING fts5 (words, content = 'parts', content_rowid = 'id', tokenize = 'unicode61 remove_diacritics 2', prefix = '2 3');
              CREATE TRIGGER part_new AFTER INSERT ON parts WHEN new.words != '' BEGIN INSERT INTO texts (rowid, words) VALUES (new.id, new.words); END;
              CREATE TRIGGER part_gone AFTER DELETE ON parts WHEN old.words != '' BEGIN INSERT INTO texts (texts, rowid, words) VALUES ('delete', old.id, old.words); END;
+             {TAGS}
              PRAGMA application_id = 0;
              PRAGMA user_version = {VERSION};"
         ))?;
@@ -192,8 +214,9 @@ impl Store {
     pub fn begin(&self, t: &Todo) -> Result<(), String> {
         if t.upto == 0.0 {
             self.0.execute("DELETE FROM parts WHERE file = ?", [t.id]).map_err(err)?;
+            self.0.execute("DELETE FROM tags WHERE file = ?", [t.id]).map_err(err)?;
         }
-        self.0.execute("UPDATE files SET tries = tries + 1 WHERE id = ?", [t.id]).map_err(err).map(|_| ())
+        self.0.execute("UPDATE files SET tries = tries + 1, by = ?, mark = ? WHERE id = ?", params![by(t.kind), mark(Path::new(&t.path)), t.id]).map_err(err).map(|_| ())
     }
 
     /// Keeps parts, and that a film was seen up to there. False: the file is
@@ -204,8 +227,12 @@ impl Store {
             let same = tx.execute("UPDATE files SET tries = 0, upto = ? WHERE id = ? AND size = ? AND mtime = ?", params![upto, t.id, t.size, t.mtime])? == 1;
             if same {
                 let mut new = tx.prepare_cached("INSERT INTO parts (file, at, way, words) VALUES (?, ?, ?, ?)")?;
+                let mut tag_it = tx.prepare_cached("INSERT OR REPLACE INTO tags (file, tag, sure) VALUES (?, ?, ?)")?;
                 for p in parts {
                     new.execute(params![t.id, p.at, p.way.as_ref().map(pack), spaced(p.words.trim())])?;
+                    for (tag, sure) in &p.tags {
+                        tag_it.execute(params![t.id, tag, sure])?;
+                    }
                 }
             }
             tx.commit()?;
@@ -218,9 +245,40 @@ impl Store {
         self.0.execute("UPDATE files SET done = 1, tries = 0, upto = 0 WHERE id = ? AND size = ? AND mtime = ?", params![t.id, t.size, t.mtime]).map_err(err).map(|_| ())
     }
 
+    /// Files that were looked at in another way than now have their turn
+    /// again. How many.
+    pub fn renew(&self, eyes: bool) -> Result<usize, String> {
+        let mut n = 0;
+        // (without a model nothing better comes of it)
+        for kind in [Kind::Document, Kind::Music, Kind::Picture, Kind::Film].into_iter().filter(|k| eyes || *k < Kind::Picture || *k == Kind::Music) {
+            n += self.0.execute("UPDATE files SET done = 0, tries = 0, upto = 0 WHERE kind = ?1 AND by NOT IN (0, ?2) AND (done = 1 OR tries > 0 OR upto > 0)", params![kind as i64, by(kind)]).map_err(err)?;
+        }
+        Ok(n)
+    }
+
+    /// The same for a file, or all in a folder, because somebody asks.
+    pub fn again(&self, path: &str) -> Result<usize, String> {
+        let path = path.trim_end_matches('/');
+        let sql = "UPDATE files SET done = 0, tries = 0, upto = 0 WHERE (path = ?1 OR (path > ?1 || '/' AND path < ?1 || '0')) AND kind >= 2 AND (by != 0 OR done = 0)";
+        self.0.execute(sql, [path]).map_err(err)
+    }
+
     /// It was stopped, which is not the file's fault.
     pub fn later(&self, t: &Todo) {
         let _ = self.0.execute("UPDATE files SET tries = 0 WHERE id = ?", [t.id]);
+    }
+
+    /// What a file shows, the surest first. None: it was not looked at yet, or
+    /// it is another file by now.
+    pub fn tags(&self, path: &str, size: i64, mtime: i64) -> Result<Option<Vec<String>>, String> {
+        let work = || {
+            let id: Option<i64> = self.0.query_row("SELECT id FROM files WHERE path = ? AND size = ? AND mtime = ? AND done = 1", params![path, size, mtime], |r| r.get(0)).optional()?;
+            let Some(id) = id else { return Ok(None) };
+            let mut s = self.0.prepare("SELECT tag FROM tags WHERE file = ? ORDER BY sure DESC")?;
+            let all = s.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            Ok(Some(all))
+        };
+        work().map_err(err)
     }
 
     /// For each kind: how many there are, and how many still have to be looked at.
@@ -236,6 +294,31 @@ const _: () = assert!(SIZE == 768);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_index_of_before() {
+        let dir = std::env::temp_dir().join(format!("splash-search-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // as version 1 made it, with a document, a photo, an icon and a new file
+        Connection::open(dir.join("index.db")).unwrap().execute_batch(
+            "CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, parent TEXT NOT NULL, name TEXT NOT NULL,
+                 kind INTEGER NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL, ino INTEGER NOT NULL,
+                 done INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0, upto REAL NOT NULL DEFAULT 0);
+             CREATE TABLE parts (id INTEGER PRIMARY KEY, file INTEGER NOT NULL REFERENCES files ON DELETE CASCADE, at REAL, way BLOB, words TEXT NOT NULL);
+             CREATE VIRTUAL TABLE texts USING fts5 (words, content = 'parts', content_rowid = 'id', tokenize = 'unicode61 remove_diacritics 2', prefix = '2 3');
+             INSERT INTO files (path, parent, name, kind, size, mtime, ino, done) VALUES ('/a.txt', '', 'a.txt', 2, 1, 1, 1, 1), ('/b.jpg', '', 'b.jpg', 3, 1, 1, 2, 1), ('/i.png', '', 'i.png', 3, 1, 1, 3, 1), ('/n.txt', '', 'n.txt', 2, 1, 1, 4, 0);
+             INSERT INTO parts (file, words) VALUES (1, 'walrus'), (2, '');
+             PRAGMA application_id = 1; PRAGMA user_version = 1;").unwrap();
+        let s = Store::open(&dir).unwrap();
+        assert_eq!(s.0.query_row("SELECT count(*) FROM parts", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        // only the photo
+        assert_eq!(s.renew(true).unwrap(), 1);
+        assert_eq!(s.counts().unwrap(), [(Kind::Document, 2, 1), (Kind::Picture, 2, 1)]);
+        assert_eq!((s.tags("/b.jpg", 1, 1).unwrap(), s.tags("/i.png", 1, 1).unwrap()), (None, Some(vec![])));
+        assert_eq!(Store::open(&dir).unwrap().renew(true).unwrap(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn many_open_a_new_one() {

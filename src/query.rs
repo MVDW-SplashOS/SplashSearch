@@ -2,6 +2,8 @@
 
 use crate::eye::{Way, SIZE};
 use crate::store::{err, is_code, spaced, Kind, Store};
+use crate::tags;
+use splash_search_client::typo::wrong;
 use rusqlite::params;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -15,6 +17,8 @@ const BELOW_BEST: f32 = 0.035;
 const LIKE_TOO: f32 = 0.088;
 /// A part of a picture always looks like something.
 const PART: f32 = 0.004;
+/// A word in no more documents than this can be a mistake there too.
+const FEW: usize = 5;
 /// What a word may be the beginning of.
 const MOST: usize = 200_000;
 
@@ -22,7 +26,7 @@ const MOST: usize = 200_000;
 pub struct Found {
     pub path: String,
     pub kind: Kind,
-    /// "name", "text" or "seen"
+    /// "name", "tag" (one that somebody gave it), "text" or "seen"
     pub why: &'static str,
     pub at: Option<f64>,
     /// the words around it
@@ -93,15 +97,26 @@ impl Query {
         let (from, to) = below.map_or((String::new(), "\u{10FFFF}".into()), |b| (format!("{}/", b.trim_end_matches('/')), format!("{}0", b.trim_end_matches('/'))));
         let like = |w: &str| format!("%{}%", w.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
         // every word of it is in the name, or in the file
-        let mut names = db.prepare_cached("SELECT id FROM files WHERE name LIKE ? ESCAPE '\\' AND path > ? AND path < ? LIMIT ?")?;
+        let mut names = db.prepare_cached("SELECT id FROM files WHERE (name LIKE ?1 ESCAPE '\\' OR own LIKE ?1 ESCAPE '\\') AND path > ?2 AND path < ?3 LIMIT ?4")?;
+        let mut shown = db.prepare_cached("SELECT file, max(sure) FROM tags WHERE tag = ? GROUP BY file")?;
         let mut inside = db.prepare_cached("SELECT DISTINCT parts.file FROM texts JOIN parts ON parts.id = texts.rowid WHERE texts MATCH ? LIMIT ?")?;
         let mut ids = |w: &str| names.query_map(params![like(w), from, to, MOST], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<HashSet<_>>>();
         let by_name = named.iter().map(|w| ids(w)).collect::<rusqlite::Result<Vec<_>>>()?.into_iter().reduce(|a, b| &a & &b).unwrap_or_default();
         let mut both: Option<HashSet<i64>> = None;
+        // what pictures show, and how surely all of it
+        let mut sure: HashMap<i64, f32> = HashMap::new();
         for w in &terms {
             let mut all = ids(w)?;
             for id in inside.query_map(params![format!("\"{w}\"*"), MOST], |r| r.get::<_, i64>(0))? {
                 all.insert(id?);
+            }
+            for tag in tags::with(w) {
+                for r in shown.query_map([tag], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f32>(1)?)))? {
+                    let (id, s) = r?;
+                    all.insert(id);
+                    let e = sure.entry(id).or_insert(s);
+                    *e = e.max(s);
+                }
             }
             both = Some(both.map_or_else(|| all.clone(), |b| &b & &all));
         }
@@ -116,25 +131,126 @@ impl Query {
             }
         }
         let whole = q.trim().to_lowercase();
-        let mut row = db.prepare_cached("SELECT path, kind, name FROM files WHERE id = ? AND path > ? AND path < ?")?;
+        let mut row = db.prepare_cached("SELECT path, kind, name, own FROM files WHERE id = ? AND path > ? AND path < ?")?;
         let mut out = vec![];
         for id in by_name.iter().copied().chain(both.unwrap_or_default().into_iter().filter(|i| !by_name.contains(i))) {
-            let Ok((path, kind, name)) = row.query_row(params![id, from, to], |r| Ok((r.get::<_, String>(0)?, Kind::from(r.get(1)?), r.get::<_, String>(2)?))) else { continue };
+            let Ok((path, kind, name, own)) = row.query_row(params![id, from, to], |r| Ok((r.get::<_, String>(0)?, Kind::from(r.get(1)?), r.get::<_, String>(2)?, r.get::<_, String>(3)?))) else { continue };
             let text = texts.get(&id);
-            let score = if by_name.contains(&id) {
+            let named = by_name.contains(&id) && named.iter().all(|w| name.contains(w));
+            let score = if by_name.contains(&id) && !named {
+                // somebody said so
+                3.5 + if own.split(',').any(|t| t.to_lowercase() == whole) { 1.0 } else { 0.0 }
+            } else if named {
                 let stem = name.rsplit_once('.').map_or(&name[..], |n| n.0);
                 // (a short name says more)
                 3.0 + if stem == whole { 1.0 } else if has_word(stem, &whole) { 0.7 } else if name.starts_with(&whole) { 0.4 } else { 0.0 } + 0.3 / (1.0 + name.chars().count() as f32 / 20.0)
             } else if let Some(t) = text {
                 (if is_code(&name) { 1.6 } else { 2.0 }) + 0.9 * t.2 / (t.2 + 5.0) * if is_code(&name) { 0.4 } else { 1.0 }
+            } else if let Some(s) = sure.get(&id) {
+                tag_score(*s)
             } else {
                 1.5
             };
+            let why = match () {
+                _ if named => "name",
+                _ if by_name.contains(&id) => "tag",
+                _ if text.is_none() && sure.contains_key(&id) => "seen",
+                _ => "text",
+            };
             let (at, text) = text.map(|t| (t.0, t.1.clone())).unwrap_or_default();
-            out.push(Found { path, kind, why: if by_name.contains(&id) { "name" } else { "text" }, at, text, score });
+            out.push(Found { path, kind, why, at, text, score });
         }
         best(&mut out, most);
         Ok(out)
+    }
+
+    /// What was most likely meant, when a word of the query is in no name and
+    /// no tag, and in hardly any document.
+    pub fn meant(&self, q: &str) -> Option<String> {
+        self.meant_of(q).unwrap_or_else(|e| {
+            eprintln!("splash-search: {}", err(e));
+            None
+        })
+    }
+
+    fn meant_of(&self, q: &str) -> rusqlite::Result<Option<String>> {
+        let db = &self.store.0;
+        let q = q.to_lowercase();
+        let words: Vec<&str> = q.split_whitespace().collect();
+        db.execute_batch("CREATE VIRTUAL TABLE IF NOT EXISTS temp.terms USING fts5vocab('main', 'texts', 'row')")?;
+        let mut names: Option<HashMap<String, usize>> = None;
+        let mut right = vec![];
+        for (i, w) in words.iter().enumerate() {
+            // in how many documents it is; None: it is a word for sure
+            let known = |w: &str| -> rusqlite::Result<Option<usize>> {
+                let like = format!("%{w}%");
+                if !tags::with(w).is_empty() || db.prepare_cached("SELECT EXISTS (SELECT 1 FROM files WHERE name LIKE ?1 OR own LIKE ?1)")?.query_row([like], |r| r.get(0))? {
+                    return Ok(None);
+                }
+                // (every mistake is in some source code)
+                let mut said = db.prepare_cached("SELECT DISTINCT files.id, files.name FROM texts JOIN parts ON parts.id = texts.rowid JOIN files ON files.id = parts.file WHERE texts MATCH ? LIMIT 300")?;
+                let said = said.query_map([format!("\"{w}\"*")], |r| r.get::<_, String>(1))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                let n = said.iter().filter(|n| !is_code(n)).count();
+                Ok((n <= FEW).then_some(n))
+            };
+            let often = if w.chars().count() < 4 || !w.chars().all(char::is_alphabetic) { None } else { known(w)? };
+            let Some(here) = often else {
+                right.push(w.to_string());
+                continue;
+            };
+            // (the one that is still typed may be the beginning of a word)
+            let last = i + 1 == words.len();
+            // the fewest mistakes, where a thing that can be seen may have one
+            // more; then those things, whole words, and what is there often
+            type Rank = (usize, usize, bool, bool, std::cmp::Reverse<usize>);
+            let mut best: Option<(Rank, String)> = None;
+            let mut could = |word: &str, common: bool, often: usize| {
+                let whole = wrong(w, word, false);
+                let Some(n) = whole.or_else(|| (last && common).then(|| wrong(w, word, true)).flatten()) else { return };
+                // (among so many words there is always one with two others)
+                if n == 0 || n > 1 && !common || !common && often < here * 10 {
+                    return;
+                }
+                let rank = (n + usize::from(!common), n, !common, whole.is_none(), std::cmp::Reverse(often));
+                if best.as_ref().is_none_or(|b| (&rank, word) < (&b.0, &b.1)) {
+                    best = Some((rank, word.into()));
+                }
+            };
+            tags::common().for_each(|t| could(t, true, 1));
+            if names.is_none() {
+                let mut all: HashMap<String, usize> = HashMap::new();
+                let mut s = db.prepare_cached("SELECT name || ' ' || own FROM files")?;
+                let mut rows = s.query([])?;
+                while let Some(r) = rows.next()? {
+                    for n in r.get_ref(0)?.as_str().unwrap_or_default().split(|c: char| !c.is_alphabetic()).filter(|n| n.len() > 3) {
+                        match all.get_mut(n) {
+                            Some(k) => *k += 1,
+                            None => drop(all.insert(n.to_lowercase(), 1)),
+                        }
+                    }
+                }
+                names = Some(all);
+            }
+            names.iter().flatten().for_each(|(n, k)| could(n, false, *k));
+            // words in files, with the same first letter
+            let from: String = w.chars().take(1).collect();
+            let mut s = db.prepare_cached("SELECT term, doc FROM temp.terms WHERE term >= ?1 AND term < ?1 || char(1114111)")?;
+            let mut rows = s.query([from])?;
+            while let Some(r) = rows.next()? {
+                // (one that is in one file only can be a mistake itself)
+                if let (Ok(t), Ok(k)) = (r.get_ref(0)?.as_str(), r.get::<_, usize>(1)) {
+                    if k > 1 && t.len().abs_diff(w.len()) < 12 {
+                        could(t, false, k);
+                    }
+                }
+            }
+            match best {
+                Some((_, b)) => right.push(b),
+                None => return Ok(None),
+            }
+        }
+        let right = right.join(" ");
+        Ok((right != words.join(" ")).then_some(right))
     }
 
     fn load(&mut self) -> rusqlite::Result<()> {
@@ -194,6 +310,11 @@ impl Query {
 /// As a whole word: not cat in catalog.
 fn has_word(name: &str, word: &str) -> bool {
     name.match_indices(word).any(|(i, w)| !name[..i].ends_with(char::is_alphanumeric) && !name[i + w.len()..].starts_with(char::is_alphanumeric))
+}
+
+/// Surely shown is as good as looking very much like it.
+fn tag_score(sure: f32) -> f32 {
+    1.3 + 0.6 * sure.clamp(0.0, 1.0)
 }
 
 fn seen_score(like: f32) -> f32 {

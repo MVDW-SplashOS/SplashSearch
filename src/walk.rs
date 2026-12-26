@@ -21,6 +21,10 @@ struct Seen {
     size: i64,
     mtime: i64,
     ino: i64,
+    /// the tags somebody gave it, with commas
+    own: String,
+    /// when anything about it changed, its name or rights too
+    ctime: i64,
     /// there is something to look at
     look: bool,
 }
@@ -31,6 +35,9 @@ struct Known {
     size: i64,
     mtime: i64,
     ino: i64,
+    own: String,
+    ctime: i64,
+    mark: Option<i64>,
 }
 
 /// Folders that say so, or that programs fill and nobody looks into.
@@ -91,7 +98,9 @@ impl Walk {
             };
             let look = kind >= Kind::Document && m.size() > 0 && (kind == Kind::Document || !project);
             let mtime = m.mtime().saturating_mul(1_000_000_000).saturating_add(m.mtime_nsec());
-            to.push(Seen { path: format!("{}/{name}", parent.trim_end_matches('/')), parent: parent.into(), name: name.to_lowercase(), kind, size: m.size() as i64, mtime, ino: m.ino() as i64, look });
+            let ctime = m.ctime().saturating_mul(1_000_000_000).saturating_add(m.ctime_nsec());
+            let own = if kind == Kind::Folder { String::new() } else { splash_search_client::own_tags(&path).join(",") };
+            to.push(Seen { path: format!("{}/{name}", parent.trim_end_matches('/')), parent: parent.into(), name: name.to_lowercase(), kind, size: m.size() as i64, mtime, ino: m.ino() as i64, own, ctime, look });
         }
         dirs
     }
@@ -103,11 +112,11 @@ impl Walk {
             let mut s = store.0.prepare_cached(sql)?;
             let mut rows = s.query(with)?;
             while let Some(r) = rows.next()? {
-                known.insert(r.get(0)?, Known { id: r.get(1)?, kind: Kind::from(r.get(2)?), size: r.get(3)?, mtime: r.get(4)?, ino: r.get(5)? });
+                known.insert(r.get(0)?, Known { id: r.get(1)?, kind: Kind::from(r.get(2)?), size: r.get(3)?, mtime: r.get(4)?, ino: r.get(5)?, own: r.get(6)?, ctime: r.get(7)?, mark: r.get(8)? });
             }
             Ok(())
         };
-        const ROW: &str = "SELECT path, id, kind, size, mtime, ino FROM files";
+        const ROW: &str = "SELECT path, id, kind, size, mtime, ino, own, ctime, mark FROM files";
         let mut todo = vec![];
         match only {
             None => {
@@ -136,7 +145,7 @@ impl Walk {
                     let mut s = store.0.prepare_cached(&format!("{ROW} WHERE path > ? || '/' AND path < ? || '0'"))?;
                     let mut rows = s.query([p, p])?;
                     while let Some(r) = rows.next()? {
-                        known.insert(r.get(0)?, Known { id: r.get(1)?, kind: Kind::from(r.get(2)?), size: r.get(3)?, mtime: r.get(4)?, ino: r.get(5)? });
+                        known.insert(r.get(0)?, Known { id: r.get(1)?, kind: Kind::from(r.get(2)?), size: r.get(3)?, mtime: r.get(4)?, ino: r.get(5)?, own: r.get(6)?, ctime: r.get(7)?, mark: r.get(8)? });
                     }
                     Ok(())
                 };
@@ -160,14 +169,18 @@ impl Walk {
         }
         let mut new = vec![];
         let mut other = vec![];
+        let mut tagged = vec![];
         for s in now {
             match known.remove(&s.path) {
                 None => new.push(s),
                 Some(k) if k.kind != s.kind || (s.kind != Kind::Folder && (k.size, k.mtime) != (s.size, s.mtime)) => other.push((k.id, s)),
+                // (replaced by one with the same date and size)
+                Some(k) if s.kind != Kind::Folder && k.ctime != s.ctime && k.mark.is_some_and(|m| crate::again::mark(Path::new(&s.path)).is_some_and(|n| n != m)) => other.push((k.id, s)),
+                Some(k) if s.kind != Kind::Folder && (k.own != s.own || k.ctime != s.ctime) => tagged.push((k.id, s)),
                 Some(_) => {}
             }
         }
-        if new.is_empty() && other.is_empty() && known.is_empty() {
+        if tagged.is_empty() && new.is_empty() && other.is_empty() && known.is_empty() {
             return Ok(());
         }
         // the same file at another place needs no second look
@@ -179,10 +192,12 @@ impl Walk {
         let work = || -> rusqlite::Result<()> {
             let tx = store.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             {
-                let mut put = tx.prepare_cached("INSERT OR REPLACE INTO files (path, parent, name, kind, size, mtime, ino, done) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")?;
-                let mut change = tx.prepare_cached("UPDATE files SET kind = ?, size = ?, mtime = ?, ino = ?, done = ?, tries = 0, upto = 0 WHERE id = ?")?;
-                let mut shift = tx.prepare_cached("UPDATE OR REPLACE files SET path = ?, parent = ?, name = ? WHERE id = ?")?;
+                let mut put = tx.prepare_cached("INSERT OR REPLACE INTO files (path, parent, name, kind, size, mtime, ino, done, own, ctime) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")?;
+                let mut change = tx.prepare_cached("UPDATE files SET kind = ?, size = ?, mtime = ?, ino = ?, done = ?, tries = 0, upto = 0, own = ?, ctime = ? WHERE id = ?")?;
+                let mut shift = tx.prepare_cached("UPDATE OR REPLACE files SET path = ?, parent = ?, name = ?, own = ?, ctime = ? WHERE id = ?")?;
+                let mut tag = tx.prepare_cached("UPDATE files SET own = ?, ctime = ?, ino = ? WHERE id = ?")?;
                 let mut old = tx.prepare_cached("DELETE FROM parts WHERE file = ?")?;
+                let mut old_tags = tx.prepare_cached("DELETE FROM tags WHERE file = ?")?;
                 let mut gone = tx.prepare_cached("DELETE FROM files WHERE id = ?")?;
                 for s in new {
                     let same = moved.get_mut(&(s.ino, s.kind)).and_then(|all| {
@@ -190,16 +205,20 @@ impl Walk {
                         Some(all.swap_remove(at).id)
                     });
                     if let Some(id) = same {
-                        shift.execute(params![s.path, s.parent, s.name, id])?;
+                        shift.execute(params![s.path, s.parent, s.name, s.own, s.ctime, id])?;
                     } else {
-                        put.execute(params![s.path, s.parent, s.name, s.kind as i64, s.size, s.mtime, s.ino, !s.look])?;
+                        put.execute(params![s.path, s.parent, s.name, s.kind as i64, s.size, s.mtime, s.ino, !s.look, s.own, s.ctime])?;
                     }
                 }
                 for (id, s) in other {
-                    change.execute(params![s.kind as i64, s.size, s.mtime, s.ino, !s.look, id])?;
+                    change.execute(params![s.kind as i64, s.size, s.mtime, s.ino, !s.look, s.own, s.ctime, id])?;
                     if !s.look {
                         old.execute([id])?;
+                        old_tags.execute([id])?;
                     }
+                }
+                for (id, s) in tagged {
+                    tag.execute(params![s.own, s.ctime, s.ino, id])?;
                 }
                 for k in moved.values().flatten() {
                     gone.execute([k.id])?;
@@ -243,7 +262,7 @@ impl Watch {
     }
 
     fn add(&mut self, dir: &Path) {
-        const WHAT: u32 = libc::IN_CLOSE_WRITE | libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO | libc::IN_ONLYDIR | libc::IN_DONT_FOLLOW;
+        const WHAT: u32 = libc::IN_CLOSE_WRITE | libc::IN_ATTRIB | libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO | libc::IN_ONLYDIR | libc::IN_DONT_FOLLOW;
         let Ok(p) = CString::new(dir.as_os_str().as_bytes()) else { return };
         let n = unsafe { libc::inotify_add_watch(self.fd.as_raw_fd(), p.as_ptr(), WHAT) };
         if n >= 0 {
@@ -283,6 +302,66 @@ impl Watch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_looked_at_again() {
+        use crate::again::by;
+        use crate::store::Part;
+        let dir = std::env::current_exe().unwrap().with_file_name(format!("again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let (a, b) = (home.join("a.txt"), home.join("b.jpg"));
+        std::fs::write(&a, "one").unwrap();
+        std::fs::write(&b, "two").unwrap();
+        std::fs::write(home.join("c.bin"), "nothing to look at").unwrap();
+        let mut store = Store::open(&dir).unwrap();
+        let mut walk = Walk::new(&[home.clone()], &[]);
+        // looks at all there is to do, and says what that was
+        let mut turn = |store: &mut Store| {
+            walk.sync(store, None).unwrap();
+            let mut did = vec![];
+            while let Some(t) = store.next(true, true).unwrap() {
+                store.begin(&t).unwrap();
+                assert!(store.add(&t, &[Part { words: "walrus".into(), ..Part::default() }], 0.0).unwrap());
+                store.finish(&t).unwrap();
+                did.push(t.path.rsplit('/').next().unwrap().to_string());
+            }
+            did
+        };
+        assert_eq!(turn(&mut store), ["a.txt", "b.jpg"]);
+        assert!(turn(&mut store).is_empty() && store.renew(true).unwrap() == 0);
+        // other rights, another name for it, a tag: the same file
+        std::fs::set_permissions(&a, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        splash_search_client::add_tags(&a, "mine").unwrap();
+        std::fs::hard_link(&b, dir.join("b2")).unwrap();
+        assert!(turn(&mut store).is_empty());
+        assert_eq!(store.0.query_row("SELECT own FROM files WHERE name = 'a.txt'", [], |r| r.get::<_, String>(0)).unwrap(), "mine");
+        // another file with the same date and size in its place, and a copy of itself
+        let swap = |p: &Path, what: &str| {
+            let (new, date) = (dir.join("new"), p.metadata().unwrap().modified().unwrap());
+            std::fs::write(&new, what).unwrap();
+            std::fs::File::options().write(true).open(&new).unwrap().set_modified(date).unwrap();
+            std::fs::rename(&new, p).unwrap();
+        };
+        swap(&a, "ONE");
+        swap(&b, "two");
+        assert_eq!(turn(&mut store), ["a.txt"]);
+        assert!(turn(&mut store).is_empty());
+        // this program sees more in pictures than it did
+        store.0.execute("UPDATE files SET by = by - 1 WHERE by != 0 AND kind = 3", []).unwrap();
+        assert_eq!((store.renew(false).unwrap(), store.renew(true).unwrap()), (0, 1));
+        // (it is found until it has its turn)
+        assert_eq!(store.0.query_row("SELECT count(*) FROM parts", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        assert_eq!(turn(&mut store), ["b.jpg"]);
+        assert_eq!(store.0.query_row("SELECT by FROM files WHERE kind = 3", [], |r| r.get::<_, i64>(0)).unwrap(), by(Kind::Picture));
+        // somebody asks
+        assert_eq!((store.again(a.to_str().unwrap()).unwrap(), turn(&mut store)), (1, vec!["a.txt".to_string()]));
+        assert_eq!(store.again(&format!("{}/", home.display())).unwrap(), 2);
+        assert_eq!(turn(&mut store).len(), 2);
+        assert_eq!((store.again("").unwrap(), store.again("/none").unwrap()), (2, 0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn names_come_and_go() {

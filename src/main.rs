@@ -1,4 +1,4 @@
-use splash_search::query::{together, Found, Query};
+use splash_search::query::{Found, Query};
 use splash_search::store::Store;
 use splash_search::{data, eyes, scan, serve, Settings};
 use std::process::ExitCode;
@@ -8,6 +8,8 @@ const USAGE: &str = "usage: splash-search WORDS…       files with these words 
        splash-search --scan        look at what is new now, and tell about it
        splash-search --watch       the same, quietly, and go on with what changes
        splash-search --status      how far it is
+       splash-search --tags FILE   what a picture shows, the surest first
+       splash-search --rescan [PATH]  look again at a file, a folder, or everything
        splash-search --forget      delete all that was found out about the files
        splash-search --serve       answer an app (see client/)";
 
@@ -55,15 +57,45 @@ fn status() -> Result<(), String> {
     Ok(())
 }
 
+/// The service sees by itself that there is something to do.
+fn rescan(path: Option<&str>) -> Result<(), String> {
+    let path = match path {
+        None => String::new(),
+        Some(p) => {
+            let p = std::path::absolute(p).map_err(|e| e.to_string())?;
+            let (dir, name) = (p.parent().unwrap_or(&p).to_string_lossy(), p.file_name().unwrap_or_default().to_string_lossy());
+            format!("{}/{name}", splash_search::query::place(&dir))
+        }
+    };
+    let n = Store::open(&data())?.again(&path)?;
+    println!("{n} files will be looked at again");
+    if n == 0 && !path.is_empty() { Err(format!("{path}: not in the index")) } else { Ok(()) }
+}
+
+/// From the index; a picture that is not in it is looked at now.
+fn tags(file: &str) -> Result<(), String> {
+    if !Settings::load().on || !eyes() {
+        return Ok(());
+    }
+    for t in scan::tags(std::path::Path::new(file))? {
+        println!("{t}");
+    }
+    Ok(())
+}
+
 fn find(q: &str) -> Result<(), String> {
     let mut query = Query::new(Store::open(&data())?);
     let words = query.words(q, None, 40)?;
-    let reader = if eyes() { serve::reader() } else { return show(words) };
-    let seen = reader.and_then(|r| query.seen(&r.way(q)?, None, 40)).unwrap_or_else(|e| {
-        eprintln!("{e}");
-        vec![]
-    });
-    show(together(words, seen, 40))
+    let reader = if eyes() {
+        serve::reader().map_err(|e| eprintln!("{e}")).ok()
+    } else {
+        None
+    };
+    let (found, meant) = serve::all(&mut query, reader.as_ref(), q, words, None, 40);
+    if let Some(m) = meant {
+        println!("     “{m}”:");
+    }
+    show(found)
 }
 
 fn show(found: Vec<Found>) -> Result<(), String> {
@@ -90,6 +122,9 @@ fn main() -> ExitCode {
         ["--scan"] => look(false),
         ["--watch"] => look(true),
         ["--status"] => status(),
+        ["--tags", file] => tags(file),
+        ["--rescan"] => rescan(None),
+        ["--rescan", path] => rescan(Some(path)),
         ["--forget"] => scan::forget(),
         ["--serve"] => serve::serve(),
         [] => Err(USAGE.into()),

@@ -2,6 +2,7 @@
 //! pictures and films. [`scan`] looks at each file once and keeps what it
 //! found ([`store`]); [`query`] answers from that. Nothing leaves the computer.
 
+pub mod again;
 pub mod content;
 pub mod eye;
 pub mod film;
@@ -10,6 +11,7 @@ pub mod query;
 pub mod scan;
 pub mod serve;
 pub mod store;
+pub mod tags;
 pub mod tokens;
 pub mod walk;
 
