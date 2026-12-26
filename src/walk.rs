@@ -175,8 +175,8 @@ impl Walk {
                 None => new.push(s),
                 Some(k) if k.kind != s.kind || (s.kind != Kind::Folder && (k.size, k.mtime) != (s.size, s.mtime)) => other.push((k.id, s)),
                 // (replaced by one with the same date and size)
-                Some(k) if s.kind != Kind::Folder && k.ctime != s.ctime && k.mark.is_some_and(|m| crate::again::mark(Path::new(&s.path)).is_some_and(|n| n != m)) => other.push((k.id, s)),
-                Some(k) if s.kind != Kind::Folder && (k.own != s.own || k.ctime != s.ctime) => tagged.push((k.id, s)),
+                Some(k) if s.kind != Kind::Folder && (k.ctime, k.ino) != (s.ctime, s.ino) && k.mark.is_some_and(|m| crate::again::mark(Path::new(&s.path)).is_some_and(|n| n != m)) => other.push((k.id, s)),
+                Some(k) if s.kind != Kind::Folder && (&k.own, k.ctime, k.ino) != (&s.own, s.ctime, s.ino) => tagged.push((k.id, s)),
                 Some(_) => {}
             }
         }
