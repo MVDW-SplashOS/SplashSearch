@@ -100,13 +100,17 @@ impl Store {
         db.busy_timeout(std::time::Duration::from_secs(20))?;
         db.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
         db.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
-        let has: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if has == VERSION {
+        let right = || Ok::<_, rusqlite::Error>(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))? == VERSION);
+        if right()? {
             return Ok(());
         }
-        db.execute_batch(&format!(
-            "BEGIN IMMEDIATE;
-             DROP TABLE IF EXISTS texts; DROP TABLE IF EXISTS parts; DROP TABLE IF EXISTS files;
+        let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+        // (somebody else may have made it while this waited)
+        if right()? {
+            return Ok(());
+        }
+        tx.execute_batch(&format!(
+            "DROP TABLE IF EXISTS texts; DROP TABLE IF EXISTS parts; DROP TABLE IF EXISTS files;
              CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, parent TEXT NOT NULL, name TEXT NOT NULL,
                  kind INTEGER NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL, ino INTEGER NOT NULL,
                  done INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0, upto REAL NOT NULL DEFAULT 0);
@@ -117,9 +121,9 @@ impl Store {
              CREATE VIRTUAL TABLE texts USING fts5 (words, content = 'parts', content_rowid = 'id', tokenize = 'unicode61 remove_diacritics 2', prefix = '2 3');
              CREATE TRIGGER part_new AFTER INSERT ON parts WHEN new.words != '' BEGIN INSERT INTO texts (rowid, words) VALUES (new.id, new.words); END;
              CREATE TRIGGER part_gone AFTER DELETE ON parts WHEN old.words != '' BEGIN INSERT INTO texts (texts, rowid, words) VALUES ('delete', old.id, old.words); END;
-             PRAGMA user_version = {VERSION};
-             COMMIT;"
-        ))
+             PRAGMA user_version = {VERSION};"
+        ))?;
+        tx.commit()
     }
 
     /// What to look at next: what is quick first, and of that the newest.
@@ -178,3 +182,27 @@ impl Store {
 }
 
 const _: () = assert!(SIZE == 768);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn many_open_a_new_one() {
+        let dir = std::env::temp_dir().join(format!("splash-search-store-{}", std::process::id()));
+        for _ in 0..10 {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::thread::scope(|s| {
+                for i in 0..12 {
+                    let dir = &dir;
+                    s.spawn(move || {
+                        let new = Store::open(dir).unwrap();
+                        new.0.execute("INSERT INTO files (path, parent, name, kind, size, mtime, ino, done) VALUES (?, '', '', 1, 0, 0, 0, 1)", [i.to_string()]).unwrap();
+                    });
+                }
+            });
+            assert_eq!(Store::open(&dir).unwrap().counts().unwrap(), [(Kind::Other, 12, 0)]);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
