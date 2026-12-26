@@ -1,6 +1,6 @@
-use splash_search::query::{together, Query};
+use splash_search::query::{together, Found, Query};
 use splash_search::store::Store;
-use splash_search::{data, scan, serve};
+use splash_search::{data, eyes, scan, serve, Settings};
 use std::process::ExitCode;
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -8,6 +8,7 @@ const USAGE: &str = "usage: splash-search WORDS…       files with these words 
        splash-search --scan        look at what is new now, and tell about it
        splash-search --watch       the same, quietly, and go on with what changes
        splash-search --status      how far it is
+       splash-search --forget      delete all that was found out about the files
        splash-search --serve       answer an app (see client/)";
 
 extern "C" fn stop(_: libc::c_int) {
@@ -35,12 +36,16 @@ fn be_gentle() {
 }
 
 fn look(forever: bool) -> Result<(), String> {
+    let settings = Settings::load();
+    if !settings.on {
+        // (for the service that is all right: it is started again with other settings)
+        return if forever { Ok(()) } else { Err("searching in files is switched off".into()) };
+    }
     be_gentle();
     for s in [libc::SIGTERM, libc::SIGINT] {
         unsafe { libc::signal(s, stop as extern "C" fn(libc::c_int) as libc::sighandler_t) };
     }
-    let home = std::env::var_os("HOME").ok_or("no home folder")?;
-    scan::run(home.as_ref(), forever, !forever)
+    scan::run(&settings, forever, !forever)
 }
 
 fn status() -> Result<(), String> {
@@ -53,11 +58,16 @@ fn status() -> Result<(), String> {
 fn find(q: &str) -> Result<(), String> {
     let mut query = Query::new(Store::open(&data())?);
     let words = query.words(q, None, 40)?;
-    let seen = serve::reader().and_then(|r| query.seen(&r.way(q)?, None, 40)).unwrap_or_else(|e| {
+    let reader = if eyes() { serve::reader() } else { return show(words) };
+    let seen = reader.and_then(|r| query.seen(&r.way(q)?, None, 40)).unwrap_or_else(|e| {
         eprintln!("{e}");
         vec![]
     });
-    for f in together(words, seen, 40) {
+    show(together(words, seen, 40))
+}
+
+fn show(found: Vec<Found>) -> Result<(), String> {
+    for f in found {
         let at = f.at.map(|a| format!(" at {}:{:02}", a as u64 / 60, a as u64 % 60)).unwrap_or_default();
         println!("{:4.2} {} {}{at}{}", f.score, f.why, f.path, if f.text.is_empty() { String::new() } else { format!("  “{}”", f.text) });
     }
@@ -80,6 +90,7 @@ fn main() -> ExitCode {
         ["--scan"] => look(false),
         ["--watch"] => look(true),
         ["--status"] => status(),
+        ["--forget"] => scan::forget(),
         ["--serve"] => serve::serve(),
         [] => Err(USAGE.into()),
         [a, ..] if a.starts_with("--") => Err(USAGE.into()),

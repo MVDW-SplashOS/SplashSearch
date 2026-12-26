@@ -30,7 +30,7 @@ impl Home {
 
     fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_splash-search"));
-        c.args(args).env("HOME", self.dir.join("home")).env("XDG_DATA_HOME", self.dir.join("data")).env("XDG_CACHE_HOME", self.dir.join("cache"));
+        c.args(args).env("HOME", self.dir.join("home")).env("XDG_DATA_HOME", self.dir.join("data")).env("XDG_CACHE_HOME", self.dir.join("cache")).env("XDG_CONFIG_HOME", self.dir.join("config"));
         c.env("SPLASH_SEARCH_MODELS", models("SPLASH_SEARCH_MODELS", "models")).env("SPLASH_OCR_MODELS", models("SPLASH_OCR_MODELS", "models/ocr"));
         c
     }
@@ -159,6 +159,58 @@ fn without_a_model() {
     assert!(more.contains("one.jpg") && more.contains("film.mkv") && !more.contains("song.ogg"), "{more}");
     assert_eq!(h.find("cat"), ["seen one.jpg"]);
     assert_eq!(h.scan(), "");
+}
+
+#[test]
+fn as_somebody_wants_it() {
+    let h = Home::new("settings");
+    h.put("here/one.txt", "walrus");
+    h.put("here/not/two.txt", "walrus");
+    h.put("there/three.txt", "walrus");
+    h.put("here/cat.jpg", photo("cat.jpg"));
+    let far = h.dir.join("disk");
+    std::fs::create_dir_all(&far).unwrap();
+    std::fs::write(far.join("four.txt"), "walrus").unwrap();
+    let set = |v: serde_json::Value| {
+        std::fs::create_dir_all(h.dir.join("config/splash-search")).unwrap();
+        std::fs::write(h.dir.join("config/splash-search/settings.json"), v.to_string()).unwrap();
+    };
+    let serve = |q: &str| {
+        use std::io::Write;
+        let mut c = h.command(&["--serve"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        writeln!(c.stdin.as_mut().unwrap(), "{}", serde_json::json!({"n": 1, "q": q})).unwrap();
+        use std::io::BufRead;
+        let mut lines = std::io::BufReader::new(c.stdout.take().unwrap()).lines();
+        let last = loop {
+            let v: serde_json::Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            if v["last"] == true {
+                break v;
+            }
+        };
+        drop(c.stdin.take());
+        c.wait().unwrap();
+        last
+    };
+    let home = h.dir.join("home");
+    set(serde_json::json!({"see": false, "folders": [home.join("here"), far], "without": [home.join("here/not")]}));
+    assert!(!h.scan().contains("cat.jpg"));
+    let found = h.find("walrus").join("\n");
+    assert!(found.contains("one.txt") && found.contains("disk/four.txt") && !found.contains("two") && !found.contains("three"), "{found}");
+    // nothing is waited for that nobody wants
+    assert!(serve("cat")["scanning"] == false && serve("cat")["last"] == true);
+    // off: no scan, no answers; the service ends well
+    set(serde_json::json!({"on": false}));
+    assert!(!h.command(&["--scan"]).output().unwrap().status.success());
+    assert!(h.command(&["--watch"]).status().unwrap().success());
+    assert_eq!(serve("cat"), serde_json::json!({"n": 1, "found": [], "last": true, "scanning": false}));
+    assert!(h.dir.join("data/splash-search/index.db").exists());
+    assert!(h.command(&["--forget"]).status().unwrap().success());
+    assert!(!h.dir.join("data/splash-search/index.db").exists());
+    // on again
+    set(serde_json::json!({}));
+    h.scan();
+    assert_eq!(h.find("cat")[0], "name here/cat.jpg");
+    assert_eq!(h.find("walrus").len(), 3);
 }
 
 #[test]

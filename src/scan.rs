@@ -179,21 +179,46 @@ fn wait_for_power(kind: Kind) -> bool {
     !stopped()
 }
 
-/// Everything there is; `forever`: and then what changes.
-pub fn run(home: &Path, forever: bool, talk: bool) -> Result<(), String> {
+/// Only one at a time.
+fn lock() -> Result<std::fs::File, String> {
     crate::private_dir(&crate::data())?;
     let lock = std::fs::File::create(crate::data().join("lock")).map_err(|e| e.to_string())?;
-    if lock.try_lock().is_err() {
-        return Err("the files are being scanned already".into());
+    // (one that was told to end needs a moment)
+    let until = Instant::now() + Duration::from_secs(3);
+    while lock.try_lock().is_err() {
+        if Instant::now() > until {
+            return Err("the files are being scanned already".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
+    Ok(lock)
+}
+
+/// Deletes the index and the small pictures.
+pub fn forget() -> Result<(), String> {
+    let _lock = lock()?;
+    let small = std::fs::read_dir(crate::cache()).into_iter().flatten().flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "png" || e == "part"));
+    for f in ["index.db-wal", "index.db-shm", "index.db"].iter().map(|n| crate::data().join(n)).chain(small) {
+        if let Err(e) = std::fs::remove_file(&f).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }) {
+            return Err(format!("{}: {e}", f.display()));
+        }
+    }
+    Ok(())
+}
+
+/// Everything there is; `forever`: and then what changes.
+pub fn run(settings: &crate::Settings, forever: bool, talk: bool) -> Result<(), String> {
+    let _lock = lock()?;
+    let eyes = crate::eyes();
     let mut store = Store::open(&crate::data())?;
-    let mut walk = Walk::new(home)?;
+    let mut walk = Walk::new(&settings.folders, &settings.without);
     walk.sync(&mut store, None)?;
+    store.listed()?;
     let (mut all, mut looker) = (Instant::now(), Looker::default());
     let mut dirty: HashSet<PathBuf> = HashSet::new();
     let mut since = Instant::now();
     while !stopped() {
-        let t = store.next(crate::eyes(), may(Kind::Film))?.filter(|t| may(t.work()));
+        let t = store.next(eyes, may(Kind::Film))?.filter(|t| may(t.work()));
         let wait = if t.is_some() { Duration::ZERO } else if dirty.is_empty() { Duration::from_secs(5) } else { Duration::from_millis(500) };
         if t.is_none() && !forever {
             return Ok(());

@@ -9,12 +9,15 @@ for SplashFiles.
 splash-search red car        # the files, and for a film the moment
 splash-search --scan         # look at what is new now
 splash-search --watch        # the same, and go on with what changes (the service)
+splash-search --forget       # delete the index
 splash-search --status       # how far it is
 ```
 
 ## Scanning
 
-A user service looks at every file in the home folder once and keeps what it
+A user service looks at every file in the home folder, or in the folders chosen
+in Settings (`~/.config/splash-search/settings.json`, see
+`client/src/settings.rs`), once and keeps what it
 found in `~/.local/share/splash-search/index.db`; a file that moves is not
 looked at again. It only gets processor time that nothing else wants. On a
 battery films wait for the mains, and below 40 % everything does.
@@ -29,7 +32,8 @@ battery films wait for the mains, and below 40 % everything does.
 - **Music**: title, artist, album.
 
 Not looked at: hidden files and folders, `node_modules` and other folders with
-a `CACHEDIR.TAG`, other disks, pictures in folders with a `.git`. A file named
+a `CACHEDIR.TAG`, other disks
+(unless chosen), pictures in folders with a `.git`. A file named
 `.nomedia` or `.trackerignore` closes a folder for it. What is said in a film is
 not listened to.
 

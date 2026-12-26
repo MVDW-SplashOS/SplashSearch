@@ -153,6 +153,7 @@ impl Store {
              CREATE VIRTUAL TABLE texts USING fts5 (words, content = 'parts', content_rowid = 'id', tokenize = 'unicode61 remove_diacritics 2', prefix = '2 3');
              CREATE TRIGGER part_new AFTER INSERT ON parts WHEN new.words != '' BEGIN INSERT INTO texts (rowid, words) VALUES (new.id, new.words); END;
              CREATE TRIGGER part_gone AFTER DELETE ON parts WHEN old.words != '' BEGIN INSERT INTO texts (texts, rowid, words) VALUES ('delete', old.id, old.words); END;
+             PRAGMA application_id = 0;
              PRAGMA user_version = {VERSION};"
         ))?;
         tx.commit()
@@ -177,9 +178,14 @@ impl Store {
         Ok(None)
     }
 
+    /// All names are there.
+    pub fn listed(&self) -> Result<(), String> {
+        self.0.execute_batch("PRAGMA application_id = 1").map_err(err)
+    }
+
     /// There are files that were not looked at yet, or it has not begun.
     pub fn scanning(&self, eyes: bool) -> Result<bool, String> {
-        let todo = "SELECT EXISTS (SELECT 1 FROM files WHERE done = 0 AND tries < 2 AND (? OR kind IN (2, 4) OR (kind = 5 AND upto = 0))) OR NOT EXISTS (SELECT 1 FROM files)";
+        let todo = "SELECT EXISTS (SELECT 1 FROM files WHERE done = 0 AND tries < 2 AND (? OR kind IN (2, 4) OR (kind = 5 AND upto = 0))) OR (SELECT application_id = 0 FROM pragma_application_id)";
         self.0.prepare_cached(todo).and_then(|mut s| s.query_row([eyes], |r| r.get(0))).map_err(err)
     }
 

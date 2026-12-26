@@ -2,6 +2,8 @@
 Description=Looks at new files, so that they can be found by what is in them
 PartOf=graphical-session.target
 After=graphical-session.target
+# (Settings starts it again at every change)
+StartLimitIntervalSec=0
 
 [Service]
 ExecStart=/usr/bin/splash-search --watch

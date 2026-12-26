@@ -2,6 +2,9 @@
 //! GTK: the apps have different versions. The answers come on a thread of
 //! their own.
 
+mod settings;
+pub use settings::{home, Settings};
+
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
@@ -53,8 +56,12 @@ fn program() -> PathBuf {
     std::env::var_os("SPLASH_SEARCH").map_or("splash-search".into(), PathBuf::from)
 }
 
-/// The program is there.
+/// The program is there, and somebody wants it.
 pub fn available() -> bool {
+    installed() && Settings::load().on
+}
+
+pub fn installed() -> bool {
     let p = program();
     if p.components().count() > 1 {
         return p.exists();

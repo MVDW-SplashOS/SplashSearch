@@ -133,8 +133,7 @@ pub fn serve() -> Result<(), String> {
     std::thread::spawn(make_room);
     let mut query = Query::new(Store::open(&crate::data())?);
     // (the model opens while the first word is typed)
-    let opening = std::thread::spawn(reader);
-    let mut opening = Some(opening);
+    let mut opening = crate::eyes().then(|| std::thread::spawn(reader));
     let mut reader = None;
     let newer = || {
         let now = asked.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -159,11 +158,17 @@ pub fn serve() -> Result<(), String> {
         let most = v["most"].as_u64().unwrap_or(60) as usize;
         let scanning = query.scanning();
         let answer = |f: &[Found], last: bool| say(json!({"n": v["n"], "found": f.iter().map(|f| named(f, below, given)).collect::<Vec<_>>(), "last": last, "scanning": last && scanning}));
+        if !crate::Settings::load().on {
+            if !say(json!({"n": v["n"], "found": [], "last": true, "scanning": false})) {
+                return Ok(());
+            }
+            continue;
+        }
         let words = query.words(q, below, most).unwrap_or_else(|e| {
             eprintln!("splash-search: {e}");
             vec![]
         });
-        let look = shows(q);
+        let look = shows(q) && crate::eyes();
         if !answer(&words, !look) {
             return Ok(());
         }

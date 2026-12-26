@@ -1,5 +1,6 @@
 //! Which files there are in the home folder, and what changed since.
 
+use crate::query::place;
 use crate::store::{err, Kind, Store};
 use rusqlite::params;
 use std::collections::{HashMap, HashSet};
@@ -39,26 +40,32 @@ fn closed(dir: &Path) -> bool {
 }
 
 /// The pictures of a program somebody works on are its icons and tests.
-fn project(home: &Path, dir: &Path) -> bool {
-    dir.ancestors().take_while(|d| *d != home && d.starts_with(home)).any(|d| d.join(".git").exists())
+fn project(root: &Path, dir: &Path) -> bool {
+    dir.ancestors().take_while(|d| *d != root && d.starts_with(root)).any(|d| d.join(".git").exists())
 }
 
 pub struct Walk {
-    home: PathBuf,
-    dev: u64,
+    /// the folders to look in
+    roots: Vec<PathBuf>,
+    without: HashSet<PathBuf>,
     watch: Option<Watch>,
 }
 
 impl Walk {
-    pub fn new(home: &Path) -> Result<Walk, String> {
+    pub fn new(folders: &[PathBuf], without: &[PathBuf]) -> Walk {
         // (/home is a link to /var/home on SplashOS: the names as people know them)
-        let home = home.to_path_buf();
-        let dev = home.metadata().map_err(|e| e.to_string())?.dev();
-        Ok(Walk { home, dev, watch: Watch::new() })
+        let known = |all: &[PathBuf]| all.iter().filter_map(|p| Some(PathBuf::from(place(p.to_str()?)))).collect::<HashSet<_>>();
+        let without = known(without);
+        Walk { roots: known(folders).into_iter().filter(|r| !without.contains(r)).collect(), without, watch: Watch::new() }
     }
 
-    /// One folder: its files, and the folders in it.
-    fn list(&mut self, dir: &Path, project: bool, to: &mut Vec<Seen>) -> Vec<PathBuf> {
+    /// Which of the chosen folders it is in: the closest.
+    fn root(&self, dir: &Path) -> Option<&PathBuf> {
+        self.roots.iter().filter(|r| dir.starts_with(r)).max_by_key(|r| r.as_os_str().len())
+    }
+
+    /// One folder: its files, and the folders in it that are on the same disk.
+    fn list(&mut self, dir: &Path, project: bool, dev: u64, to: &mut Vec<Seen>) -> Vec<PathBuf> {
         if let Some(w) = &mut self.watch {
             // (before reading it: what comes in between is told)
             w.add(dir);
@@ -72,7 +79,7 @@ impl Walk {
             let Ok(m) = e.metadata() else { continue };
             let path = e.path();
             let kind = if m.is_dir() {
-                if m.dev() != self.dev || closed(&path) {
+                if m.dev() != dev || closed(&path) || self.without.contains(&path) {
                     continue;
                 }
                 dirs.push(path.clone());
@@ -105,14 +112,18 @@ impl Walk {
         match only {
             None => {
                 read(ROW, &[]).map_err(err)?;
-                todo.push(self.home.clone());
+                // what is on a disk that is not there now stays known
+                let away: Vec<&PathBuf> = self.roots.iter().filter(|r| !r.is_dir()).collect();
+                known.retain(|p, _| !self.root(Path::new(p)).is_some_and(|r| away.contains(&r)));
+                todo.extend(self.roots.iter().filter(|r| r.is_dir()).cloned());
             }
             Some(dirs) => {
                 for d in dirs {
-                    let Some(p) = d.to_str().filter(|_| *d == self.home || d.starts_with(&self.home)) else { continue };
+                    let Some(p) = d.to_str() else { continue };
+                    let Some(root) = self.root(d) else { continue };
                     read(&format!("{ROW} WHERE parent = ?"), &[&p]).map_err(err)?;
                     // (one that is hidden, closed or gone has nothing to show)
-                    let shown = d.is_dir() && d.ancestors().take_while(|a| *a != self.home).all(|a| !a.file_name().unwrap_or_default().as_bytes().starts_with(b".") && !closed(a));
+                    let shown = d.is_dir() && d.ancestors().take_while(|a| *a != root.as_path()).all(|a| !self.without.contains(a) && !a.file_name().unwrap_or_default().as_bytes().starts_with(b".") && !closed(a));
                     if shown {
                         todo.push(d.clone());
                     } else {
@@ -138,8 +149,10 @@ impl Walk {
             if now.len() > MOST || !been.insert(d.clone()) {
                 continue;
             }
-            let p = project(&self.home, &d);
-            for sub in self.list(&d, p, &mut now) {
+            let Some(root) = self.root(&d) else { continue };
+            let Ok(dev) = root.metadata().map(|m| m.dev()) else { continue };
+            let p = project(root, &d);
+            for sub in self.list(&d, p, dev, &mut now) {
                 if only.is_none() || sub.to_str().is_some_and(|s| !known.contains_key(s)) {
                     todo.push(sub);
                 }
@@ -283,7 +296,7 @@ mod tests {
             std::fs::hard_link(home.join("a/b/one.txt"), home.join(n)).unwrap();
         }
         let mut store = Store::open(&dir).unwrap();
-        let mut walk = Walk::new(&home).unwrap();
+        let mut walk = Walk::new(&[home.clone()], &[]);
         let all = |s: &Store| {
             let mut q = s.0.prepare("SELECT path, id FROM files ORDER BY path").unwrap();
             let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).unwrap().map(Result::unwrap);
@@ -305,6 +318,25 @@ mod tests {
         assert_eq!(names(&store).iter().filter(|n| n.contains(".txt")).count(), 0);
         std::fs::remove_dir_all(home.join("z")).unwrap();
         walk.sync(&mut store, None).unwrap();
+        assert!(names(&store).is_empty());
+        // two folders, one of them hidden in the other, and one left out
+        for f in ["in/a.txt", "in/not/b.txt", "in/.hidden/c.txt", "other/d.txt"] {
+            let f = home.join(f);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, "1").unwrap();
+        }
+        let mut walk = Walk::new(&[home.join("in"), home.join("in/.hidden/")], &[home.join("in/not")]);
+        walk.sync(&mut store, None).unwrap();
+        assert_eq!(names(&store), ["in/.hidden/c.txt", "in/a.txt"]);
+        walk.sync(&mut store, Some(&HashSet::from([home.join("in/not"), home.join("other"), home.join("in/.hidden")]))).unwrap();
+        assert_eq!(names(&store), ["in/.hidden/c.txt", "in/a.txt"]);
+        // a disk that is taken out, and a folder that is no longer wanted
+        std::fs::rename(home.join("in"), home.join("away")).unwrap();
+        walk.sync(&mut store, None).unwrap();
+        assert_eq!(names(&store), ["in/.hidden/c.txt", "in/a.txt"]);
+        Walk::new(&[home.join("other")], &[]).sync(&mut store, None).unwrap();
+        assert_eq!(names(&store), ["other/d.txt"]);
+        Walk::new(&[], &[]).sync(&mut store, None).unwrap();
         assert!(names(&store).is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }

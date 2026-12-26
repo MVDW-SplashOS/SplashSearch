@@ -13,15 +13,17 @@ pub mod store;
 pub mod tokens;
 pub mod walk;
 
+pub use splash_search_client::Settings;
 use std::path::{Path, PathBuf};
 
 pub fn models() -> PathBuf {
     std::env::var_os("SPLASH_SEARCH_MODELS").map_or("/usr/share/splash-search".into(), PathBuf::from)
 }
 
-/// Without it everything is still found by name, words and tags.
+/// Without it, or when nobody wants it, everything is still found by name,
+/// words and tags.
 pub fn eyes() -> bool {
-    models().join(scan::EYE).exists()
+    Settings::load().see && models().join(scan::EYE).exists()
 }
 
 fn dir(name: &str, or: &str) -> PathBuf {

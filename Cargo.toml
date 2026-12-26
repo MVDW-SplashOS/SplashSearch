@@ -18,6 +18,7 @@ name = "splash-search"
 path = "src/main.rs"
 
 [dependencies]
+splash-search-client = { path = "client" }
 splash-ocr = { git = "https://github.com/MVDW-SplashOS/SplashOCR" }
 rten = { version = "0.28", default-features = false, features = ["onnx_format", "mmap"] }
 rten-tensor = "0.28"

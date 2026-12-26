@@ -38,7 +38,7 @@ impl Found {
 
 /// A folder as the index calls it, whatever links lead to it.
 pub fn place(dir: &str) -> String {
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
+    let home = splash_search_client::home();
     let whole = |p: &std::path::Path| p.canonicalize().ok();
     match whole(dir.as_ref()).zip(whole(&home)).and_then(|(d, h)| Some(home.join(d.strip_prefix(h).ok()?))) {
         Some(p) => p.to_string_lossy().trim_end_matches('/').into(),
