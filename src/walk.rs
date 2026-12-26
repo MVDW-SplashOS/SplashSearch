@@ -158,7 +158,11 @@ impl Walk {
             return Ok(());
         }
         // the same file at another place needs no second look
-        let mut moved: HashMap<(i64, Kind), (i64, Known)> = known.into_values().map(|k| ((k.ino, k.kind), (k.id, k))).collect();
+        // (several names can be one file)
+        let mut moved: HashMap<(i64, Kind), Vec<Known>> = HashMap::new();
+        for k in known.into_values() {
+            moved.entry((k.ino, k.kind)).or_default().push(k);
+        }
         let work = || -> rusqlite::Result<()> {
             let tx = store.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             {
@@ -168,8 +172,11 @@ impl Walk {
                 let mut old = tx.prepare_cached("DELETE FROM parts WHERE file = ?")?;
                 let mut gone = tx.prepare_cached("DELETE FROM files WHERE id = ?")?;
                 for s in new {
-                    let same = moved.get(&(s.ino, s.kind)).is_some_and(|(_, k)| s.kind == Kind::Folder || (k.size, k.mtime) == (s.size, s.mtime));
-                    if let Some((id, _)) = same.then(|| moved.remove(&(s.ino, s.kind))).flatten() {
+                    let same = moved.get_mut(&(s.ino, s.kind)).and_then(|all| {
+                        let at = all.iter().position(|k| s.kind == Kind::Folder || (k.size, k.mtime) == (s.size, s.mtime))?;
+                        Some(all.swap_remove(at).id)
+                    });
+                    if let Some(id) = same {
                         shift.execute(params![s.path, s.parent, s.name, id])?;
                     } else {
                         put.execute(params![s.path, s.parent, s.name, s.kind as i64, s.size, s.mtime, s.ino, !s.look])?;
@@ -181,8 +188,8 @@ impl Walk {
                         old.execute([id])?;
                     }
                 }
-                for (id, _) in moved.values() {
-                    gone.execute([id])?;
+                for k in moved.values().flatten() {
+                    gone.execute([k.id])?;
                 }
             }
             tx.commit()
@@ -257,5 +264,48 @@ impl Watch {
             }
         }
         (!missed).then_some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_come_and_go() {
+        let dir = std::env::temp_dir().join(format!("splash-search-walk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        std::fs::create_dir_all(home.join("a/b")).unwrap();
+        std::fs::write(home.join("a/b/one.txt"), "1").unwrap();
+        // three names of one file
+        for n in ["a/two.txt", "a/b/three.txt"] {
+            std::fs::hard_link(home.join("a/b/one.txt"), home.join(n)).unwrap();
+        }
+        let mut store = Store::open(&dir).unwrap();
+        let mut walk = Walk::new(&home).unwrap();
+        let all = |s: &Store| {
+            let mut q = s.0.prepare("SELECT path, id FROM files ORDER BY path").unwrap();
+            let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).unwrap().map(Result::unwrap);
+            rows.map(|(p, id)| (p[home.to_str().unwrap().len() + 1..].to_string(), id)).collect::<Vec<_>>()
+        };
+        let names = |s: &Store| all(s).into_iter().map(|a| a.0).collect::<Vec<_>>();
+        walk.sync(&mut store, None).unwrap();
+        assert_eq!(names(&store), ["a", "a/b", "a/b/one.txt", "a/b/three.txt", "a/two.txt"]);
+        let ids = |s: &Store| all(s).into_iter().map(|a| a.1).collect::<HashSet<_>>();
+        let before = ids(&store);
+        // another name for the folder: the same files
+        std::fs::rename(home.join("a"), home.join("z")).unwrap();
+        walk.sync(&mut store, Some(&HashSet::from([home.clone()]))).unwrap();
+        assert_eq!(names(&store), ["z", "z/b", "z/b/one.txt", "z/b/three.txt", "z/two.txt"]);
+        assert_eq!(ids(&store), before);
+        // closed, and all of it gone
+        std::fs::write(home.join("z/.nomedia"), "").unwrap();
+        walk.sync(&mut store, Some(&HashSet::from([home.join("z")]))).unwrap();
+        assert_eq!(names(&store).iter().filter(|n| n.contains(".txt")).count(), 0);
+        std::fs::remove_dir_all(home.join("z")).unwrap();
+        walk.sync(&mut store, None).unwrap();
+        assert!(names(&store).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
