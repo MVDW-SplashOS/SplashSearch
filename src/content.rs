@@ -9,6 +9,8 @@ use std::process::{Command, Stdio};
 
 /// More of a file is not read.
 const MOST: u64 = 8 << 20;
+/// Nor is more text of one kept: some 400 pages.
+const KEPT: usize = 2 << 20;
 /// Pages that are pictures of paper.
 const PAGES: &str = "60";
 
@@ -26,7 +28,7 @@ fn output(c: &mut Command) -> Result<String, String> {
 /// `read`: the words in a picture, for scanned paper.
 pub fn parts(file: &Path, read: &mut dyn FnMut(&RgbImage) -> Result<String, String>) -> Result<Vec<Part>, String> {
     let end = file.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-    let text = match end.as_str() {
+    let mut text = match end.as_str() {
         "pdf" => {
             let text = output(Command::new("pdftotext").args(["-q", "-enc", "UTF-8"]).arg(file).arg("-"))?;
             if text.chars().filter(|c| c.is_alphanumeric()).count() < 40 {
@@ -50,6 +52,9 @@ pub fn parts(file: &Path, read: &mut dyn FnMut(&RgbImage) -> Result<String, Stri
             if ["html", "htm", "xhtml"].contains(&end.as_str()) { bare(&text) } else { text }
         }
     };
+    if text.len() > KEPT {
+        text.truncate((0..=KEPT).rev().find(|i| text.is_char_boundary(*i)).unwrap_or(0));
+    }
     Ok(vec![Part { words: text, ..Part::default() }])
 }
 

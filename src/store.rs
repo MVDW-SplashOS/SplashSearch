@@ -4,6 +4,7 @@
 use crate::eye::{Way, SIZE};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 /// Another model or another way of reading: everything is looked at again.
 const VERSION: i32 = 1;
@@ -91,13 +92,19 @@ impl Store {
         crate::private_dir(dir)?;
         let db = Connection::open(dir.join("index.db")).map_err(err)?;
         let s = Store(db);
-        s.prepare().map_err(err)?;
-        Ok(s)
+        // (a new file does not wait its turn everywhere, when two open it)
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            match s.prepare() {
+                Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) && Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
+                r => return r.map(|_| s).map_err(err),
+            }
+        }
     }
 
     fn prepare(&self) -> rusqlite::Result<()> {
         let db = &self.0;
-        db.busy_timeout(std::time::Duration::from_secs(20))?;
+        db.busy_timeout(Duration::from_secs(20))?;
         db.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
         db.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
         let right = || Ok::<_, rusqlite::Error>(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))? == VERSION);
@@ -190,7 +197,7 @@ mod tests {
     #[test]
     fn many_open_a_new_one() {
         let dir = std::env::temp_dir().join(format!("splash-search-store-{}", std::process::id()));
-        for _ in 0..10 {
+        for _ in 0..60 {
             let _ = std::fs::remove_dir_all(&dir);
             std::thread::scope(|s| {
                 for i in 0..12 {

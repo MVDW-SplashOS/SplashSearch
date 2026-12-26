@@ -64,7 +64,17 @@ fn find(q: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// What was used by one thread is there for the next: else a scan takes twice
+/// the memory, and keeps it.
+fn be_small() {
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 18);
+    }
+}
+
 fn main() -> ExitCode {
+    be_small();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["--scan"] => look(false),

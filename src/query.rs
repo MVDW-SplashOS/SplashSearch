@@ -36,6 +36,16 @@ impl Found {
     }
 }
 
+/// A folder as the index calls it, whatever links lead to it.
+pub fn place(dir: &str) -> String {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
+    let whole = |p: &std::path::Path| p.canonicalize().ok();
+    match whole(dir.as_ref()).zip(whole(&home)).and_then(|(d, h)| Some(home.join(d.strip_prefix(h).ok()?))) {
+        Some(p) => p.to_string_lossy().trim_end_matches('/').into(),
+        None => dir.trim_end_matches('/').into(),
+    }
+}
+
 /// The words of a query, as the index has them. (One letter is in every file.)
 fn terms(q: &str) -> Vec<String> {
     let q = spaced(&q.to_lowercase());
@@ -109,7 +119,7 @@ impl Query {
             let score = if by_name.contains(&id) {
                 let stem = name.rsplit_once('.').map_or(&name[..], |n| n.0);
                 // (a short name says more)
-                3.0 + if stem == whole { 1.0 } else if name.starts_with(&whole) { 0.6 } else { 0.0 } + 0.3 / (1.0 + name.chars().count() as f32 / 20.0)
+                3.0 + if stem == whole { 1.0 } else if has_word(stem, &whole) { 0.7 } else if name.starts_with(&whole) { 0.4 } else { 0.0 } + 0.3 / (1.0 + name.chars().count() as f32 / 20.0)
             } else if let Some(t) = text {
                 2.0 + 0.9 * t.2 / (t.2 + 5.0)
             } else {
@@ -176,6 +186,11 @@ impl Query {
     }
 }
 
+/// As a whole word: not cat in catalog.
+fn has_word(name: &str, word: &str) -> bool {
+    name.match_indices(word).any(|(i, w)| !name[..i].ends_with(char::is_alphanumeric) && !name[i + w.len()..].starts_with(char::is_alphanumeric))
+}
+
 fn seen_score(like: f32) -> f32 {
     1.0 + (like * 5.0).min(0.99)
 }
@@ -224,6 +239,7 @@ mod tests {
     fn words_of_a_query() {
         assert_eq!(terms("Red-car  \"x* 猫が"), ["red", "car", "猫", "が"]);
         assert!(terms("  %!").is_empty());
+        assert!(has_word("my cat (2)", "cat") && has_word("cat_1", "cat") && !has_word("catalog of cats", "cat"));
         assert_eq!(tidy(&spaced("a 猫が好き b\nc")), "a 猫が好き b c");
     }
 }

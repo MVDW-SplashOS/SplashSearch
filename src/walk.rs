@@ -51,7 +51,8 @@ pub struct Walk {
 
 impl Walk {
     pub fn new(home: &Path) -> Result<Walk, String> {
-        let home = home.canonicalize().map_err(|e| format!("{}: {e}", home.display()))?;
+        // (/home is a link to /var/home on SplashOS: the names as people know them)
+        let home = home.to_path_buf();
         let dev = home.metadata().map_err(|e| e.to_string())?.dev();
         Ok(Walk { home, dev, watch: Watch::new() })
     }

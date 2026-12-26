@@ -3,7 +3,7 @@
 
 use crate::eye::Reader;
 use crate::picture;
-use crate::query::{together, Query};
+use crate::query::{place, together, Found, Query};
 use crate::store::{Kind, Store};
 use crate::film;
 use image::imageops::FilterType;
@@ -32,6 +32,15 @@ fn shows(q: &str) -> bool {
 fn say(v: Value) -> bool {
     let mut out = std::io::stdout().lock();
     writeln!(out, "{v}").and_then(|_| out.flush()).is_ok()
+}
+
+/// With the name of the folder that the app gave it.
+fn named(f: &Found, below: Option<&str>, given: Option<&str>) -> Value {
+    let mut v = f.json();
+    if let Some((given, rest)) = given.zip(below.and_then(|b| f.path.strip_prefix(b))) {
+        v["path"] = format!("{}{rest}", given.trim_end_matches('/')).into();
+    }
+    v
 }
 
 /// A small picture of a file, or of a moment in a film.
@@ -139,9 +148,11 @@ pub fn serve() -> Result<(), String> {
                 now = asked.1.wait(now).unwrap_or_else(|e| e.into_inner());
             }
         };
-        let (q, below) = (v["q"].as_str().unwrap_or_default(), v["below"].as_str());
+        let (q, given) = (v["q"].as_str().unwrap_or_default(), v["below"].as_str());
+        let below = given.map(place);
+        let below = below.as_deref();
         let most = v["most"].as_u64().unwrap_or(60) as usize;
-        let answer = |f: &[crate::query::Found], last: bool| say(json!({"n": v["n"], "found": f.iter().map(|f| f.json()).collect::<Vec<_>>(), "last": last}));
+        let answer = |f: &[Found], last: bool| say(json!({"n": v["n"], "found": f.iter().map(|f| named(f, below, given)).collect::<Vec<_>>(), "last": last}));
         let words = query.words(q, below, most).unwrap_or_else(|e| {
             eprintln!("splash-search: {e}");
             vec![]
