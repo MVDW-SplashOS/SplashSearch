@@ -1,6 +1,7 @@
 # Packages splash_search for SplashBuilder: proves that the offline build works,
-# puts the sources, the vendored crates and the models in one tarball, and publishes it
-# as a pre-release (v<version>). Runs on every push to main.
+# puts the sources, the vendored crates and the models that see in one tarball, those
+# that name things in another (a file of a release has to be below 2 GiB), and
+# publishes them as a pre-release (v<version>). Runs on every push to main.
 name: package splash_search
 
 on:
@@ -53,6 +54,16 @@ jobs:
           # the same files as the last time: a new date, of a folder too, would build crates again
           find vendor -exec touch -h -d 2020-01-01 {} +
 
+      # models, crates and two tarballs: more than there is free
+      - name: Make room
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h .
+
+      - name: Keep the models for the next time
+        uses: actions/cache@v4
+        with:
+          path: models
+          key: models-${{ hashFiles('models.txt') }}
+
       - name: Fetch the models, and what the scanner uses
         run: |
           ./fetch-models.sh
@@ -77,9 +88,19 @@ jobs:
           cp -r Cargo.toml Cargo.lock README.md LICENSE src client data tests models models.txt .cargo vendor "stage/$pkg/"
           # the build recipe, as in every repacked package
           cp -r packaging/. "stage/$pkg/"
-          XZ_OPT=-T0 tar --owner=0 --group=0 --numeric-owner \
-              -cJf "$pkg.tar.xz" -C stage "$pkg"
+          names="splash_search_names-$ver"
+          mkdir -p "stage/$names/models"
+          mv "stage/$pkg"/models/{ram_plus,pixai_tagger}_fp16.onnx "stage/$names/models/"
+          cp LICENSE models.txt "stage/$names/"
+          cp -r packaging-names/. "stage/$names/"
+          for p in "$pkg" "$names"; do
+              # (weights hardly get smaller: the quick level does as well)
+              XZ_OPT="-T0 -2" tar --owner=0 --group=0 --numeric-owner -cJf "$p.tar.xz" -C stage "$p"
+              rm -r "stage/$p"
+          done
+          ls -l ./*.tar.xz
           echo "tarball=$pkg.tar.xz" >> "$GITHUB_OUTPUT"
+          echo "names=$names.tar.xz" >> "$GITHUB_OUTPUT"
 
       - name: Publish the pre-release
         uses: softprops/action-gh-release@v2
@@ -88,4 +109,6 @@ jobs:
           name: "splash_search ${{ steps.version.outputs.version }}"
           prerelease: true
           fail_on_unmatched_files: true
-          files: ${{ steps.package.outputs.tarball }}
+          files: |
+            ${{ steps.package.outputs.tarball }}
+            ${{ steps.package.outputs.names }}

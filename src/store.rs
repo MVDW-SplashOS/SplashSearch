@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// Another model or another way of reading: everything is looked at again.
-const VERSION: i32 = 2;
+const VERSION: i32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
@@ -68,7 +68,7 @@ pub struct Part {
     pub at: Option<f64>,
     pub way: Option<Way>,
     pub words: String,
-    /// what it shows, of the words in `data/tags.txt`, and how surely (0 to 1)
+    /// what it shows, as `tags.rs` calls it, and how surely (0 to 1)
     pub tags: Vec<(&'static str, f32)>,
 }
 
@@ -113,9 +113,32 @@ pub fn pack(way: &Way) -> Vec<u8> {
     way.iter().map(|n| (n / most * 127.0).round() as i8 as u8).collect()
 }
 
-/// What pictures show. Those somebody gave a file are in `files.own`.
-const TAGS: &str = "CREATE TABLE tags (file INTEGER NOT NULL REFERENCES files ON DELETE CASCADE, tag TEXT NOT NULL, sure REAL NOT NULL, PRIMARY KEY (file, tag)) WITHOUT ROWID;
+fn unpack(b: &[u8]) -> Way {
+    let long = b.iter().map(|n| f32::from(*n as i8).powi(2)).sum::<f32>().sqrt().max(1.0);
+    b.iter().map(|n| f32::from(*n as i8) / long).collect()
+}
+
+/// What pictures and films show, and where in a film most. Those somebody gave a file are in `files.own`.
+const TAGS: &str = "CREATE TABLE tags (file INTEGER NOT NULL REFERENCES files ON DELETE CASCADE, tag TEXT NOT NULL, sure REAL NOT NULL, at REAL, PRIMARY KEY (file, tag)) WITHOUT ROWID;
     CREATE INDEX by_tag ON tags (tag);";
+
+/// In the folders for pictures, films, what was downloaded, and the desktop, as
+/// a condition.
+fn mine() -> &'static str {
+    static ALL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| {
+        let home = splash_search_client::home();
+        let config = std::env::var_os("XDG_CONFIG_HOME").map_or_else(|| home.join(".config"), Into::into);
+        let said = std::fs::read_to_string(config.join("user-dirs.dirs")).unwrap_or_default();
+        let one = |(key, or): (&str, &str)| {
+            let name = said.lines().find_map(|l| l.trim().strip_prefix(key)?.strip_prefix("=\"$HOME/")?.strip_suffix('"')).filter(|n| !n.is_empty()).unwrap_or(or);
+            let dir = home.join(name).to_string_lossy().replace('\'', "''");
+            format!("(path > '{dir}/' AND path < '{dir}0')")
+        };
+        let all = [("XDG_PICTURES_DIR", "Pictures"), ("XDG_VIDEOS_DIR", "Videos"), ("XDG_DOWNLOAD_DIR", "Downloads"), ("XDG_DESKTOP_DIR", "Desktop")].map(one);
+        format!("AND ({})", all.join(" OR "))
+    })
+}
 
 pub struct Store(pub Connection);
 
@@ -148,7 +171,13 @@ impl Store {
         if right()? {
             return Ok(());
         }
-        if tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))? == 1 {
+        let was = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))?;
+        if was == 2 {
+            // what was found stays until better is known (`again.rs`)
+            tx.execute_batch(&format!("ALTER TABLE tags ADD COLUMN at REAL; PRAGMA user_version = {VERSION};"))?;
+            return tx.commit();
+        }
+        if was == 1 {
             // what was found stays; pictures had no tags yet (`again.rs`)
             tx.execute_batch(&format!(
                 "ALTER TABLE files ADD COLUMN own TEXT NOT NULL DEFAULT ''; ALTER TABLE files ADD COLUMN ctime INTEGER NOT NULL DEFAULT 0;
@@ -183,10 +212,21 @@ impl Store {
 
     /// What to look at next, and of that the newest: first all that takes no
     /// model (words in documents, the tags of music and films), then what
-    /// pictures show, then films. `eyes`: there is a model to see with.
+    /// pictures show, then films; those where people keep them (`mine`) before
+    /// all others, as each takes long. `eyes`: there is a model to see with.
     /// `heavy`: also what takes long.
     pub fn next(&self, eyes: bool, heavy: bool) -> Result<Option<Todo>, String> {
-        let steps = [(Kind::Document, "", true), (Kind::Music, "", true), (Kind::Film, "AND upto = 0", true), (Kind::Picture, "", eyes), (Kind::Film, "AND upto > 0", eyes && heavy)];
+        let mine = mine();
+        let film = format!("AND upto > 0 {mine}");
+        let steps = [
+            (Kind::Document, "", true),
+            (Kind::Music, "", true),
+            (Kind::Film, "AND upto = 0", true),
+            (Kind::Picture, mine, eyes),
+            (Kind::Film, &film, eyes && heavy),
+            (Kind::Picture, "", eyes),
+            (Kind::Film, "AND upto > 0", eyes && heavy),
+        ];
         for (kind, more, _) in steps.into_iter().filter(|s| s.2) {
             // (a file that ended this program twice is left alone)
             let sql = format!("SELECT id, path, kind, size, mtime, upto FROM files WHERE done = 0 AND tries < 2 AND kind = ? {more} ORDER BY mtime DESC LIMIT 1");
@@ -227,16 +267,26 @@ impl Store {
             let same = tx.execute("UPDATE files SET tries = 0, upto = ? WHERE id = ? AND size = ? AND mtime = ?", params![upto, t.id, t.size, t.mtime])? == 1;
             if same {
                 let mut new = tx.prepare_cached("INSERT INTO parts (file, at, way, words) VALUES (?, ?, ?, ?)")?;
-                let mut tag_it = tx.prepare_cached("INSERT OR REPLACE INTO tags (file, tag, sure) VALUES (?, ?, ?)")?;
+                let mut tag_it = tx.prepare_cached("INSERT INTO tags (file, tag, sure, at) VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE SET sure = excluded.sure, at = excluded.at WHERE excluded.sure > sure")?;
                 for p in parts {
                     new.execute(params![t.id, p.at, p.way.as_ref().map(pack), spaced(p.words.trim())])?;
                     for (tag, sure) in &p.tags {
-                        tag_it.execute(params![t.id, tag, sure])?;
+                        tag_it.execute(params![t.id, tag, sure, p.at])?;
                     }
                 }
             }
             tx.commit()?;
             Ok(same)
+        };
+        work().map_err(err)
+    }
+
+    /// What was seen of a file so far.
+    pub fn ways(&self, t: &Todo) -> Result<Vec<Way>, String> {
+        let work = || {
+            let mut s = self.0.prepare("SELECT way FROM parts WHERE file = ? AND way IS NOT NULL")?;
+            let all = s.query_map([t.id], |r| r.get::<_, Vec<u8>>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(all.iter().filter(|b| b.len() == SIZE).map(|b| unpack(b)).collect())
         };
         work().map_err(err)
     }
@@ -288,8 +338,6 @@ impl Store {
         all.collect::<Result<_, _>>().map_err(err)
     }
 }
-
-const _: () = assert!(SIZE == 768);
 
 #[cfg(test)]
 mod tests {

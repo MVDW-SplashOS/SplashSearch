@@ -10,11 +10,11 @@ use std::collections::{HashMap, HashSet};
 
 /// How much a picture has to look like the words, and how much less than the
 /// best one. Measured with labelled photos: see the README.
-const LIKE: f32 = 0.071;
-const BELOW_BEST: f32 = 0.035;
+const LIKE: f32 = 0.062;
+const BELOW_BEST: f32 = 0.045;
 /// The same when the words themselves were found somewhere: then those are
 /// most likely meant.
-const LIKE_TOO: f32 = 0.088;
+const LIKE_TOO: f32 = 0.072;
 /// A part of a picture always looks like something.
 const PART: f32 = 0.004;
 /// A word in no more documents than this can be a mistake there too.
@@ -32,6 +32,8 @@ pub struct Found {
     /// the words around it
     pub text: String,
     pub score: f32,
+    /// all the words are of who is in it, or of what they are from
+    pub who: bool,
 }
 
 impl Found {
@@ -98,26 +100,34 @@ impl Query {
         let like = |w: &str| format!("%{}%", w.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
         // every word of it is in the name, or in the file
         let mut names = db.prepare_cached("SELECT id FROM files WHERE (name LIKE ?1 ESCAPE '\\' OR own LIKE ?1 ESCAPE '\\') AND path > ?2 AND path < ?3 LIMIT ?4")?;
-        let mut shown = db.prepare_cached("SELECT file, max(sure) FROM tags WHERE tag = ? GROUP BY file")?;
+        let mut shown = db.prepare_cached("SELECT file, max(sure), at FROM tags WHERE tag = ? GROUP BY file")?;
         let mut inside = db.prepare_cached("SELECT DISTINCT parts.file FROM texts JOIN parts ON parts.id = texts.rowid WHERE texts MATCH ? LIMIT ?")?;
         let mut ids = |w: &str| names.query_map(params![like(w), from, to, MOST], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<HashSet<_>>>();
         let by_name = named.iter().map(|w| ids(w)).collect::<rusqlite::Result<Vec<_>>>()?.into_iter().reduce(|a, b| &a & &b).unwrap_or_default();
         let mut both: Option<HashSet<i64>> = None;
-        // what pictures show, and how surely all of it
-        let mut sure: HashMap<i64, f32> = HashMap::new();
+        // what pictures and films show, how surely, and when
+        let mut sure: HashMap<i64, (f32, Option<f64>)> = HashMap::new();
+        let mut who: Option<HashSet<i64>> = None;
         for w in &terms {
             let mut all = ids(w)?;
+            let mut named = HashSet::new();
             for id in inside.query_map(params![format!("\"{w}\"*"), MOST], |r| r.get::<_, i64>(0))? {
                 all.insert(id?);
             }
             for tag in tags::with(w) {
-                for r in shown.query_map([tag], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f32>(1)?)))? {
+                for r in shown.query_map([tag], |r| Ok((r.get::<_, i64>(0)?, (r.get::<_, f32>(1)?, r.get(2)?))))? {
                     let (id, s) = r?;
                     all.insert(id);
+                    if tags::is_name(tag) {
+                        named.insert(id);
+                    }
                     let e = sure.entry(id).or_insert(s);
-                    *e = e.max(s);
+                    if s.0 > e.0 {
+                        *e = s;
+                    }
                 }
             }
+            who = Some(who.map_or_else(|| named.clone(), |b| &b & &named));
             both = Some(both.map_or_else(|| all.clone(), |b| &b & &all));
         }
         // together in one part, with the words around them
@@ -147,7 +157,7 @@ impl Query {
             } else if let Some(t) = text {
                 (if is_code(&name) { 1.6 } else { 2.0 }) + 0.9 * t.2 / (t.2 + 5.0) * if is_code(&name) { 0.4 } else { 1.0 }
             } else if let Some(s) = sure.get(&id) {
-                tag_score(*s)
+                tag_score(s.0)
             } else {
                 1.5
             };
@@ -157,8 +167,9 @@ impl Query {
                 _ if text.is_none() && sure.contains_key(&id) => "seen",
                 _ => "text",
             };
-            let (at, text) = text.map(|t| (t.0, t.1.clone())).unwrap_or_default();
-            out.push(Found { path, kind, why, at, text, score });
+            let (at, text) = text.map(|t| (t.0, t.1.clone())).unwrap_or_else(|| (sure.get(&id).filter(|_| why == "seen").and_then(|s| s.1), String::new()));
+            let who = who.as_ref().is_some_and(|w| w.contains(&id));
+            out.push(Found { path, kind, why, at, text, score, who });
         }
         best(&mut out, most);
         Ok(out)
@@ -219,7 +230,7 @@ impl Query {
             tags::common().for_each(|t| could(t, true, 1));
             if names.is_none() {
                 let mut all: HashMap<String, usize> = HashMap::new();
-                let mut s = db.prepare_cached("SELECT name || ' ' || own FROM files")?;
+                let mut s = db.prepare_cached("SELECT name || ' ' || own FROM files UNION ALL SELECT tag FROM tags")?;
                 let mut rows = s.query([])?;
                 while let Some(r) = rows.next()? {
                     for n in r.get_ref(0)?.as_str().unwrap_or_default().split(|c: char| !c.is_alphabetic()).filter(|n| n.len() > 3) {
@@ -246,6 +257,8 @@ impl Query {
             }
             match best {
                 Some((_, b)) => right.push(b),
+                // (it is there, and looks like nothing else)
+                None if here > 0 => right.push(w.to_string()),
                 None => return Ok(None),
             }
         }
@@ -299,7 +312,7 @@ impl Query {
         for (id, (s, at)) in all.into_iter().filter(|(_, v)| v.0 >= LIKE.max(limit)) {
             let Ok((path, kind)) = row.query_row([id], |r| Ok((r.get::<_, String>(0)?, Kind::from(r.get(1)?)))) else { continue };
             if path.starts_with(&from) {
-                out.push(Found { path, kind, why: "seen", at, text: String::new(), score: seen_score(s) });
+                out.push(Found { path, kind, why: "seen", at, text: String::new(), score: seen_score(s), who: false });
             }
         }
         best(&mut out, most);

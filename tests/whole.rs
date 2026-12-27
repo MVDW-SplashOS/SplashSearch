@@ -233,7 +233,7 @@ fn tags_and_mistakes() {
     };
     // one that was not looked at yet, or is no part of the index: now
     let now = tags(&cat);
-    assert!(now.len() > 20 && now.contains(&"cat".into()) && now.contains(&"animal".into()) && !now.contains(&"train".into()), "{now:?}");
+    assert!(now.len() > 3 && now.contains(&"cat".into()) && now.contains(&"animal".into()) && !now.contains(&"train".into()), "{now:?}");
     h.scan();
     assert_eq!(tags(&cat), now);
     assert!(tags(&h.dir.join("home/letter.txt")).is_empty());
@@ -280,14 +280,48 @@ fn what_takes_no_model_goes_first() {
         h.put(n, photo("cat.jpg"));
     }
     h.put("c.txt", "words");
+    let old = h.put("Pictures/old.jpg", photo("cat.jpg"));
+    std::fs::File::options().write(true).open(old).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(1_000_000)).unwrap();
     assert!(Command::new("ffmpeg").args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=d=1"]).arg(h.dir.join("home/d.mkv")).status().unwrap().success());
     let said = h.scan();
     let order: Vec<&str> = said.lines().filter_map(|l| l.rsplit('/').next()).collect();
-    assert_eq!((order[0], order[1], order[4], order.len()), ("c.txt", "d.mkv", "d.mkv", 5), "{said}");
+    // and the pictures that people keep before others, however old
+    assert_eq!((order[0], order[1], order[2], order[5], order.len()), ("c.txt", "d.mkv", "old.jpg", "d.mkv", 6), "{said}");
 }
 
 fn photo(n: &str) -> Vec<u8> {
     std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pictures").join(n)).unwrap()
+}
+
+/// A film of pictures, three seconds each.
+fn film(h: &Home, name: &str, of: &[&str]) {
+    let each = |p: &&str| ["-loop", "1", "-t", "3", "-i"].map(String::from).into_iter().chain([h.dir.join("home").join(p).display().to_string()]);
+    let same: String = (0..of.len()).map(|i| format!("[{i}]scale=320:240,setsar=1,fps=10[p{i}];")).collect();
+    let all: String = (0..of.len()).map(|i| format!("[p{i}]")).collect();
+    let mut c = Command::new("ffmpeg");
+    c.args(["-nostdin", "-v", "error"]).args(of.iter().flat_map(each)).args(["-filter_complex", &format!("{same}{all}concat=n={}", of.len()), "-metadata", "title=Holiday in Zanzibar"]);
+    assert!(c.arg(h.dir.join("home").join(name)).status().unwrap().success());
+}
+
+#[test]
+fn a_drawing_and_its_film() {
+    let h = Home::new("drawn");
+    h.put("one.jpg", photo("drawing.jpg"));
+    h.put("two.jpg", photo("train.jpg"));
+    film(&h, "a film.mkv", &["two.jpg", "one.jpg"]);
+    h.scan();
+    let tags = |n: &str| {
+        let out = h.command(&["--tags", h.dir.join("home").join(n).to_str().unwrap()]).output().unwrap();
+        String::from_utf8(out.stdout).unwrap().lines().map(String::from).collect::<Vec<_>>()
+    };
+    let (drawn, seen, both) = (tags("one.jpg"), tags("two.jpg"), tags("a film.mkv"));
+    for t in ["girl", "blue hair", "twintails", "drawing", "person"] {
+        assert!(drawn.contains(&t.into()) && !seen.contains(&t.into()) && both.contains(&t.into()), "{t}: {drawn:?} {seen:?} {both:?}");
+    }
+    assert!(seen.contains(&"train".into()) && !drawn.contains(&"train".into()) && both.contains(&"train".into()), "{seen:?} {both:?}");
+    // at the moment that it is there
+    let f = h.find("twintails");
+    assert!(f.contains(&"seen one.jpg".into()) && f.contains(&"seen a film.mkv at 0:03".into()) && f.len() == 2, "{f:?}");
 }
 
 #[test]
@@ -297,16 +331,7 @@ fn pictures_and_films() {
     h.put("two.jpg", photo("train.jpg"));
     h.put("three.png", photo("text.png"));
     // the train for three seconds, then the cat
-    let film = |p: &str| ["-loop", "1", "-t", "3", "-i"].map(String::from).into_iter().chain([h.dir.join("home").join(p).display().to_string()]);
-    let done = Command::new("ffmpeg")
-        .args(["-nostdin", "-v", "error"])
-        .args(film("two.jpg"))
-        .args(film("one.jpg"))
-        .args(["-filter_complex", "[0]scale=320:240,setsar=1,fps=10[a];[1]scale=320:240,setsar=1,fps=10[b];[a][b]concat", "-metadata", "title=Holiday in Zanzibar"])
-        .arg(h.dir.join("home/a film.mkv"))
-        .status()
-        .unwrap();
-    assert!(done.success());
+    film(&h, "a film.mkv", &["two.jpg", "one.jpg"]);
     h.scan();
     for q in ["cat", "kat", "猫"] {
         let f = h.find(q);

@@ -20,7 +20,7 @@ const KEPT: usize = 3000;
 
 pub fn reader() -> Result<Reader, String> {
     let m = crate::models();
-    Reader::open(&m.join("text_model_int8.onnx"), &m.join("tokenizer.model"))
+    Reader::open(&m.join("siglip2_text_4bit.onnx"), &m.join("tokenizer.model"))
 }
 
 /// One or two letters are the beginning of a word, a sign of Chinese is one.
@@ -74,7 +74,9 @@ pub fn all(query: &mut Query, reader: Option<&Reader>, q: &str, words: Vec<Found
     let complain = |e: String| eprintln!("splash-search: {e}");
     let way = |q: &str| reader.and_then(|r| r.way(q.trim()).map_err(complain).ok());
     let look = |query: &mut Query, w: Option<Way>| w.and_then(|w| query.seen(&w, below, most).map_err(complain).ok()).unwrap_or_default();
-    let seen = look(query, way(q));
+    // (somebody who looks for a name does not want who looks a little like it)
+    let named = words.iter().any(|w| w.who);
+    let seen = if named { vec![] } else { look(query, way(q)) };
     let code = |f: &Found| is_code(f.path.rsplit('/').next().unwrap_or_default());
     // it is a word, as sure as can be
     if words.iter().any(|w| w.why != "text" && w.why != "seen") {

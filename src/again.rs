@@ -5,6 +5,7 @@
 //! changed (it was replaced by one with the same date, or got other rights or
 //! tags), its [`mark`] tells. How it was looked at is kept as [`by`].
 
+use crate::eye::Side;
 use crate::store::Kind;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -13,7 +14,7 @@ use std::sync::OnceLock;
 /// Raise the number of a kind when more is read from it, or it is read better:
 /// all files of that kind are looked at again, one by one, and are found as
 /// before until it is their turn.
-const HOW: [(Kind, u32); 4] = [(Kind::Document, 1), (Kind::Picture, 2), (Kind::Music, 1), (Kind::Film, 1)];
+const HOW: [(Kind, u32); 4] = [(Kind::Document, 1), (Kind::Picture, 3), (Kind::Music, 1), (Kind::Film, 2)];
 
 fn hash(from: u64, b: &[u8]) -> u64 {
     b.iter().fold(from, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100000001b3))
@@ -31,7 +32,7 @@ fn model(h: u64, file: &Path) -> u64 {
 pub fn by(kind: Kind) -> i64 {
     static ALL: OnceLock<Vec<(Kind, i64)>> = OnceLock::new();
     let all = ALL.get_or_init(|| {
-        let eye = model(START, &crate::models().join(crate::scan::EYE));
+        let eye = [crate::scan::EYE, Side::Photo.file(), Side::Drawn.file()].iter().fold(START, |h, f| model(h, &crate::models().join(f)));
         let mut ocr: Vec<_> = std::fs::read_dir(splash_ocr::models()).into_iter().flatten().flatten().map(|f| f.path()).filter(|p| p.is_file()).collect();
         ocr.sort();
         let reads = ocr.iter().fold(START, |h, f| model(h, f));
@@ -43,8 +44,6 @@ pub fn by(kind: Kind) -> i64 {
                 }
                 if matches!(kind, Kind::Picture | Kind::Film) {
                     h = hash(h, &eye.to_le_bytes());
-                }
-                if *kind == Kind::Picture {
                     h = hash(h, &crate::tags::made().to_le_bytes());
                 }
                 (*kind, (h >> 1).max(1) as i64)
